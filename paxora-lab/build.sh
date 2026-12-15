@@ -118,6 +118,88 @@ def run(binary, directory):
             for s in (origin,tls): s.shutdown()
 with tempfile.TemporaryDirectory() as d:
     run(os.path.abspath(sys.argv[1]),pathlib.Path(d))
+# The application sends generated configuration over a pipe. Exercise that
+# exact mode with two isolated processes on loopback and a throwaway key.
+import hashlib, shutil
+from contextlib import ExitStack
+def pipe_case(binary, root):
+    binary = str(pathlib.Path(binary).resolve())
+    version = subprocess.check_output([binary,"-v"],timeout=8)
+    if b"v1.19.34-entry-lab2 linux arm64" not in version: raise RuntimeError("wrong release")
+    plain = root/"check"
+    plain.mkdir()
+    (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
+    subprocess.run([binary,"-t","-d",str(plain),"-f",str(plain/"config.yaml")],timeout=10,check=True,stdout=subprocess.DEVNULL)
+    print("ARM64 version and minimal -t preflight passed")
+    cert,key=str(root/"loop.pem"),str(root/"loop.key")
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN=loopback.invalid","-addext","subjectAltName=IP:127.0.0.1",
+                    "-keyout",key,"-out",cert],check=True,stderr=subprocess.DEVNULL)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert,key)
+    with hs.ThreadingHTTPServer((local,0),Origin) as tls, ExitStack() as stack:
+        tls.socket=ctx.wrap_socket(tls.socket,server_side=True)
+        threading.Thread(target=tls.serve_forever,daemon=True).start()
+        stack.callback(tls.shutdown)
+        with ExitStack() as reserved:
+            ports=[]
+            for _ in range(3):
+                s=reserved.enter_context(socket.socket())
+                s.bind((local,0))
+                ports.append(s.getsockname()[1])
+        ss,mixed,ctl=ports
+        cred=secrets.token_hex(18)
+        secret=secrets.token_hex(18)
+        def start(name,config,port):
+            d=root/name
+            d.mkdir()
+            cfg={"mode":"rule","log-level":"silent","allow-lan":False,"bind-address":local,
+                 "ipv6":False,"dns":{"enable":False}}
+            cfg.update(config)
+            proc=subprocess.Popen([str(root/"mihomo"),"-d",str(d),"-f","-"],stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            def cleanup():
+                proc.terminate()
+                try: proc.wait(timeout=3)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            stack.callback(cleanup)
+            proc.stdin.write(json.dumps(cfg).encode())
+            proc.stdin.close()
+            for _ in range(100):
+                if proc.poll() is not None: raise RuntimeError(name+" exited")
+                try:
+                    with socket.create_connection((local,port),timeout=.2): return proc
+                except OSError: time.sleep(.05)
+            raise RuntimeError(name+" listener unavailable")
+        shutil.copy2(binary,root/"mihomo")
+        (root/"paxentry.sha256").write_text(hashlib.sha256(b"fixture.invalid").hexdigest()+"\n")
+        server=start("server",{"listeners":[{"name":"trial","type":"shadowsocks","listen":local,"port":ss,
+                 "cipher":"aes-128-gcm","password":cred,"udp":False}],"rules":["MATCH,DIRECT"]},ss)
+        client=start("client",{"mixed-port":mixed,"external-controller":f"{local}:{ctl}","secret":secret,
+               "proxies":[{"name":"fixture","type":"ss","server":local,"port":ss,"cipher":"aes-128-gcm","password":cred}],
+               "rules":["MATCH,fixture"]},mixed)
+        c=hc.HTTPConnection(local,ctl,timeout=4)
+        c.request("GET","/proxies/DIRECT?entry-stats=1",headers={"Authorization":"Bearer "+secret})
+        r=c.getresponse()
+        if r.status!=200 or r.getheader("X-Entry-Stats")!="true 0 0 0 0 0": raise RuntimeError("opt-in failed")
+        r.read();c.close()
+        def request():
+            c=hc.HTTPSConnection(local,mixed,timeout=4,context=ssl.create_default_context(cafile=cert))
+            try:
+                c.set_tunnel(local,tls.server_port)
+                c.request("GET","/body")
+                r=c.getresponse()
+                return r.status==200 and r.read()==body
+            finally: c.close()
+        if not request(): raise RuntimeError("encrypted path body")
+        server.terminate();server.wait(timeout=5)
+        try: leaked=request()
+        except (OSError,hc.HTTPException): leaked=False
+        if leaked: raise RuntimeError("SS listener was bypassed")
+        if client.poll() is not None: raise RuntimeError("client exited after peer stopped")
+        print("ARM64 pipe config and opt-in passed; SS + CONNECT verified TLS body passed; removing SS failed as expected")
+with tempfile.TemporaryDirectory() as d:
+    pipe_case(sys.argv[1],pathlib.Path(d))
 PYARM
 elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   echo "The final binary requires a native ARM64 runner" >&2
