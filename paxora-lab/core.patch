@@ -12,6 +12,114 @@
 +	paxentry.Record(ctx, satisfied)
  	t = uint16(time.Since(start) / time.Millisecond)
  	if t == 0 {
+--- /dev/null
++++ b/adapter/outbound/pax_export_test.go
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package outbound
++
++import "github.com/metacubex/mihomo/component/dialer"
++
++// This method only exists in the test binary. Intercept after resolution,
++// immediately before the OS would create an external TCP socket.
++func (s *ShadowSocks) PaxLabTransport(f dialer.NetDialerFunc) {
++ s.dialer = dialer.NewDialer(append(s.DialOptions(),dialer.WithNetDialer(f))...)
++}
+--- /dev/null
++++ b/adapter/outbound/pax_path_test.go
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package outbound_test
++
++import (
++ "context"
++ "crypto/rand"
++ "encoding/hex"
++ "errors"
++ "io"
++ "net"
++ "os"
++ "sync/atomic"
++ "testing"
++ "time"
++
++ "github.com/metacubex/mihomo/adapter/outbound"
++ "github.com/metacubex/mihomo/component/resolver"
++ C "github.com/metacubex/mihomo/constant"
++ "github.com/metacubex/mihomo/dns"
++ D "github.com/miekg/dns"
++)
++
++func TestPaxSSPath(t *testing.T) {
++ mode:=os.Getenv("PAX_PATH_TEST")
++ if mode!="off" && mode!="on" {t.Skip("dedicated test executable only")}
++ const host="fixture.invalid"
++ var stalled atomic.Bool
++ var queries,primary,secondary atomic.Int32
++ var servers []dns.NameServer
++ for i:=0;i<2;i++ {
++  pc,e:=net.ListenPacket("udp4","127.0.0.1:0")
++  if e!=nil{t.Fatal(e)}
++  srv:=&D.Server{PacketConn:pc,Handler:D.HandlerFunc(func(w D.ResponseWriter,q *D.Msg){
++   if len(q.Question)!=1 || q.Question[0].Name!=host+"." || q.Question[0].Qtype!=D.TypeA {return}
++   ip:="1.1.1.1"
++   if stalled.Load(){ip="8.8.8.8";queries.Add(1)}
++   rr,err:=D.NewRR(host+". 60 IN A "+ip);if err!=nil{t.Error(err);return}
++   a:=new(D.Msg);a.SetReply(q);a.Answer=[]D.RR{rr}
++   _=w.WriteMsg(a)
++  })}
++  go func(){_ = srv.ActivateAndServe()}()
++  defer srv.Shutdown()
++  servers=append(servers,dns.NameServer{Net:"udp",Addr:pc.LocalAddr().String()})
++ }
++ r:=dns.NewResolver(dns.Config{ProxyServer:servers}).ProxyResolver
++ original,disabled:=resolver.ProxyServerHostResolver,resolver.DisableIPv6
++ defer func(){resolver.ProxyServerHostResolver=original;resolver.DisableIPv6=disabled}()
++ resolver.ProxyServerHostResolver=r
++ resolver.DisableIPv6=true
++ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
++ defer cancel()
++ ips,e:=r.LookupIPv4(ctx,host)
++ if e!=nil || len(ips)!=1 || ips[0].String()!="1.1.1.1"{t.Fatal("local DNS fixture failed",e)}
++ key:=make([]byte,24);if _,e:=rand.Read(key);e!=nil{t.Fatal(e)}
++ ss,e:=outbound.NewShadowSocks(outbound.ShadowSocksOption{Name:"fixture",Server:host,Port:4321,Cipher:"aes-128-gcm",Password:hex.EncodeToString(key)})
++ if e!=nil{t.Fatal(e)}
++ defer ss.Close()
++ done:=make(chan struct{})
++ var wire atomic.Int64
++ client,peer:=net.Pipe();defer client.Close();defer peer.Close()
++ drained:=make(chan struct{})
++ go func(){n,_:=io.Copy(io.Discard,peer);wire.Store(n);close(drained)}()
++ ss.PaxLabTransport(func(c context.Context,network,addr string)(net.Conn,error){
++  switch addr{
++  case "1.1.1.1:4321":
++   if primary.Add(1)!=1{return nil,errors.New("duplicate first dial")}
++   stalled.Store(true);defer close(done)
++   select {case <-c.Done():return nil,c.Err();case <-time.After(1900*time.Millisecond):return nil,errors.New("simulated timeout")}
++  case "8.8.8.8:4321":
++   secondary.Add(1);return client,nil
++  }
++  t.Error("unexpected transport address");return nil,errors.New("unexpected address")
++ })
++ con,e:=ss.DialContext(ctx,&C.Metadata{Host:"destination.invalid",DstPort:443})
++ if primary.Load()!=1 {t.Fatal("primary was not attempted exactly once")}
++ if mode=="off" {
++  if e==nil||queries.Load()!=0||secondary.Load()!=0{t.Fatal("unarmed path modified")}
++  t.Log("unarmed: one stalled attempt, no alternate queries or connections")
++  return
++ }
++ if e!=nil||secondary.Load()!=1||queries.Load()<1{t.Fatal("backup not used",e)}
++ defer con.Close()
++ _=con.SetWriteDeadline(time.Now().Add(time.Second))
++ if _,e=con.Write([]byte("fixture"));e!=nil{t.Fatal(e)}
++ con.Close()
++ select{case <-drained:case <-ctx.Done():t.Fatal("pipe not closed")}
++ if wire.Load()<=7{t.Fatal("missing encrypted payload")}
++ select{case <-done:case <-ctx.Done():t.Fatal("primary not cancelled")}
++ ips,e=r.LookupIPv4(ctx,host)
++ if e!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Fatal("cache changed")}
++ t.Log("armed: Shadowsocks -> dialer -> local UDP resolvers -> one same-port alternate -> encrypted pipe; first cached answer retained")
++}
 --- a/adapter/outbound/shadowsocks.go
 +++ b/adapter/outbound/shadowsocks.go
 @@ -2,4 +2,5 @@
