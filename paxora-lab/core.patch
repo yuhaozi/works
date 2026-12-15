@@ -70,6 +70,67 @@
 + }
 +}
 --- /dev/null
++++ b/dns/pax_integration_test.go
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package dns
++import(
++ "context"
++ "net"
++ "os"
++ "sync/atomic"
++ "testing"
++ "time"
++ "github.com/metacubex/mihomo/internal/paxentry"
++ D "github.com/miekg/dns"
++)
++type paxFixture struct{ address string; hits atomic.Int32 }
++func (p *paxFixture) Address() string{return "fixture"}
++func (p *paxFixture) ResetConnection(){}
++func (p *paxFixture) ExchangeContext(ctx context.Context,q *D.Msg)(*D.Msg,error){
++ p.hits.Add(1)
++ a:=new(D.Msg);a.SetReply(q)
++ rr,e:=D.NewRR(q.Question[0].Name+" 60 IN A "+p.address)
++ if e!=nil{return nil,e}
++ a.Answer=[]D.RR{rr}
++ return a,nil
++}
++func TestPaxIntegration(t *testing.T){
++ if os.Getenv("PAX_LAB_TEST_BINARY")!="1"{t.Skip("runs in a dedicated disposable test directory")}
++ const host="fixture.invalid"
++ const addr=host+":4321"
++ a:=&paxFixture{address:"1.1.1.1"}
++ b:=&paxFixture{address:"8.8.8.8"}
++ r:=&Resolver{main:[]dnsClient{a,b},cache:Config{}.newCache()}
++ ctx,cancel:=context.WithTimeout(context.Background(),4*time.Second);defer cancel()
++ q:=new(D.Msg);q.SetQuestion(D.Fqdn(host),D.TypeA)
++ cached,e:=a.ExchangeContext(ctx,q);if e!=nil{t.Fatal(e)}
++ putMsgToCache(r.cache,q.Question[0],cached)
++ done:=make(chan struct{})
++ client,peer:=net.Pipe();defer client.Close();defer peer.Close()
++ var calls atomic.Int32
++ dial:=func(c context.Context,n,dest string)(net.Conn,error){
++  calls.Add(1)
++  if n!="tcp"{t.Errorf("unexpected transport %s",n)}
++  switch dest{
++  case addr:
++   defer close(done)
++   ips,err:=r.LookupIPv4(c,host)
++   if err!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Errorf("primary lookup changed");return nil,context.Canceled}
++   <-c.Done()
++   return nil,c.Err()
++  case "8.8.8.8:4321":
++   return client,nil
++  default:t.Errorf("unexpected destination %s",dest);return nil,context.Canceled
++  }
++ }
++ conn,err:=paxentry.Dial(ctx,addr,dial)
++ if err!=nil||conn!=client||calls.Load()!=2||b.hits.Load()!=1{t.Fatalf("fallback failed, attempts %d, error %v",calls.Load(),err)}
++ select{case <-done:case <-time.After(time.Second):t.Fatal("original still pending")}
++ ips,err:=r.LookupIPv4(ctx,host)
++ if err!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Fatal("resolver cache changed")}
++}
+--- /dev/null
 +++ b/dns/paxentry.go
 @@ -0,0 +1,71 @@
 +// SPDX-License-Identifier: GPL-3.0-only
