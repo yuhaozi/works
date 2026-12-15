@@ -9,7 +9,7 @@ git apply --check "$ROOT/core.patch"
 git apply "$ROOT/core.patch"
 gofmt -w adapter/adapter.go adapter/outbound/shadowsocks.go adapter/pax_test.go adapter/outbound/pax*_test.go dns/resolver.go dns/pax*.go hub/route/proxies.go internal/paxentry/*.go
 go version
-go test -count=1 -timeout=90s -race -run '^TestPax' ./internal/paxentry
+go test -count=1 -timeout=90s -race -v -run '^TestPax' ./internal/paxentry
 go test -mod=readonly -tags with_gvisor -count=1 -timeout=120s -run '^TestPax' ./dns ./adapter
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -23,7 +23,7 @@ mv "$tmp/disabled" "$tmp/paxentry.sha256"
 PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.34-entry-lab1' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.34-entry-lab2' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -73,6 +73,9 @@ def run(binary, directory):
             try:
                 c.request("GET",endpoint,headers={"Authorization":"Bearer "+token})
                 r = c.getresponse()
+                if "entry-stats" in endpoint:
+                    if r.getheader("X-Entry-Stats") != "false 0 0 0 0 0":
+                        raise RuntimeError("missing disabled baseline")
                 return r.status, json.loads(r.read())
             finally: c.close()
         p = subprocess.Popen([binary,"-d",str(directory),"-f",str(path)],stdout=subprocess.DEVNULL)
@@ -85,6 +88,9 @@ def run(binary, directory):
                 except OSError: pass
                 time.sleep(0.1)
             else: raise RuntimeError("No version response")
+            if control("/proxies/DIRECT?entry-stats=1")[0] != 200:
+                raise RuntimeError("stats status")
+            print("anonymous counters default off verified")
             base = f"http://{local}:{origin.server_port}"
             for actual,expected,want in [(200,"200",200),(403,"200",503),(503,"200",503),
                                          (204,"200-204",200),(403,"*",200),(403,"",200)]:
