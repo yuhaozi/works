@@ -1,0 +1,9 @@
+# Mihomo v1.19.34 entry fallback experiment
+
+The patch targets [commit 0455d0d](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8) under GPL-3.0. It changes the manual proxy delay endpoint to reject a mismatching explicit HTTP status, leaving scheduled URL checks and shared health history semantics alone. It also adds a disabled-by-default, single-host fallback for plain Shadowsocks TCP dials. No credentials or production endpoints are included.
+
+For an isolated build use Go 1.26 with the unmodified source at that commit checked out in an empty sibling directory named `upstream` beside `build.sh`. Run `bash build.sh` from a disposable checkout. The script applies `core.patch` to that checkout, runs tests and cross-compiles for Linux ARM64. No service or router is installed. Dependencies follow the pinned module files.
+
+An optional file named `paxentry.sha256` next to the executable holds one SHA-256 digest of an approved lower-case ASCII server name without a trailing dot. With no valid file only the manual status change is active. The fallback is limited to a single public IPv4 answer from a simple IPv4 resolver configuration with two or three upstreams. It waits 850 ms after the first DNS result, gives those same upstreams up to 350 ms to supply another valid address, and races at most one alternative on the original port. It keeps the initial dial alive. The global limit allows one start per two seconds and at most two outstanding fallback operations. Immediate failures, non-standard dialers, IP literals, TFO, plugins, custom DNS policies and IPv6-enabled resolvers are outside this experiment.
+
+The first successful TCP connection wins. This cannot fix a failure after the TCP handshake or guarantee that a service will accept a request. The build is intended for isolated testing only.

@@ -1,0 +1,455 @@
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -2,4 +2,5 @@
+ 
+ import (
++	"github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"encoding/json"
+@@ -275,4 +276,5 @@
+ 
+ 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
++	paxentry.Record(ctx, satisfied)
+ 	t = uint16(time.Since(start) / time.Millisecond)
+ 	if t == 0 {
+--- a/adapter/outbound/shadowsocks.go
++++ b/adapter/outbound/shadowsocks.go
+@@ -2,4 +2,5 @@
+ 
+ import (
++	"github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"fmt"
+@@ -215,4 +216,8 @@
+ 	if ss.kcptunClient != nil {
+ 		return ss.kcptunClient.OpenStream(ctx, ss.listenPacketContext)
++	}
++	if o := ss.option; o != nil && o.DialerForAPI == nil && o.DialerProxy == "" &&
++		!o.TFO && !o.MPTCP && o.Plugin == "" && !o.UDPOverTCP {
++		return paxentry.Dial(ctx, ss.addr, ss.dialer.DialContext)
+ 	}
+ 	return ss.dialer.DialContext(ctx, "tcp", ss.addr)
+--- /dev/null
++++ b/adapter/pax_test.go
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package adapter_test
++import (
++ "context"
++ "net/http"
++ "net/http/httptest"
++ "strconv"
++ "testing"
++ "time"
++ "github.com/metacubex/mihomo/adapter"
++ "github.com/metacubex/mihomo/adapter/outbound"
++ "github.com/metacubex/mihomo/common/utils"
++ "github.com/metacubex/mihomo/internal/paxentry"
++)
++func TestPaxActualURL(t *testing.T){
++ srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
++  if r.Method!="HEAD"{t.Error(r.Method)}
++  code,_:=strconv.Atoi(r.URL.Path[1:]);w.WriteHeader(code)
++ }))
++ defer srv.Close()
++ original:=adapter.UnifiedDelay.Load()
++ defer adapter.UnifiedDelay.Store(original)
++ p:=adapter.NewProxy(outbound.NewDirect())
++ for _,u:=range []bool{false,true}{
++  adapter.UnifiedDelay.Store(u)
++  for _,tc:=range []struct{path,expected string;pass bool}{
++   {"/200","200",true},{"/403","200",false},{"/503","200",false},{"/204","200-204",true},{"/403","*",true},
++  }{
++   url:=srv.URL+tc.path
++   exp,err:=utils.NewUnsignedRanges[uint16](tc.expected);if err!=nil{t.Fatal(err)}
++   ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second)
++   c,b:=paxentry.Track(ctx)
++   d,e:=p.URLTest(c,url,exp);cancel()
++   if e!=nil||d==0||b.Load()!=tc.pass||p.AliveForTestUrl(url)!=tc.pass{t.Fatalf("status %s expected %s unified %v, d=%d error=%v",tc.path,tc.expected,u,d,e)}
++  }
++ }
++}
+--- /dev/null
++++ b/dns/paxentry.go
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package dns
++
++import (
++ "context"
++ "net/netip"
++ "strings"
++
++ "github.com/metacubex/mihomo/internal/paxentry"
++ D "github.com/miekg/dns"
++)
++
++// The controller and LAN DNS replies are never rewritten. A single-use callback
++// belongs only to the current SS TCP dial and the same resolver instance.
++func (r *Resolver) paxOffer(ctx context.Context,host string,q *D.Msg,ips []netip.Addr){
++ if r.ipv6 || len(ips)!=1 || len(q.Question)!=1 || q.Question[0].Qtype!=D.TypeA ||
++  len(r.main)<2 || len(r.main)>3 || len(r.fallback)!=0 || len(r.policy)!=0 {return}
++ primary:=ips[0].Unmap()
++ paxentry.Offer(ctx,host,primary,func(short context.Context) netip.Addr{
++  answers:=make(chan netip.Addr,len(r.main))
++  for _,up:=range r.main{
++   query:=new(D.Msg)
++   query.SetQuestion(D.Fqdn(host),D.TypeA)
++   go func(client dnsClient,request *D.Msg){
++    var next netip.Addr
++    if short.Err()==nil{
++     res,err:=client.ExchangeContext(short,request)
++     if err==nil{next=paxAddress(res,host,primary)}
++    }
++    answers<-next
++   }(up,query)
++  }
++  for range r.main{
++   select {
++   case <-short.Done():return netip.Addr{}
++   case ip:=<-answers:if ip.IsValid(){return ip}
++   }
++  }
++  return netip.Addr{}
++ })
++}
++
++// Accept only an A owner reached by the original question's CNAME chain.
++func paxAddress(msg *D.Msg,host string,primary netip.Addr) netip.Addr{
++ if msg==nil || !msg.Response || msg.Truncated || msg.Rcode!=D.RcodeSuccess ||
++  len(msg.Question)!=1 || msg.Question[0].Qclass!=D.ClassINET ||
++  msg.Question[0].Qtype!=D.TypeA || !strings.EqualFold(msg.Question[0].Name,D.Fqdn(host)) {return netip.Addr{}}
++ name:=D.Fqdn(host)
++ for i:=0;i<9;i++{
++  target:="";var answer netip.Addr
++  for _,rr:=range msg.Answer{
++   h:=rr.Header()
++   if !strings.EqualFold(h.Name,name) || h.Class!=D.ClassINET {continue}
++   switch v:=rr.(type){
++   case *D.CNAME:
++    if h.Ttl==0 || v.Target=="" || (target!="" && !strings.EqualFold(target,v.Target)){return netip.Addr{}}
++    target=v.Target
++   case *D.A:
++    if h.Ttl==0 {return netip.Addr{}}
++    ip,ok:=netip.AddrFromSlice(v.A)
++    ip=ip.Unmap()
++    if !ok || !paxentry.Public(ip) {return netip.Addr{}}
++    if ip!=primary && !answer.IsValid(){answer=ip}
++   }
++  }
++  if target=="" {return answer}
++  if answer.IsValid(){return netip.Addr{}}
++  name=target
++ }
++ return netip.Addr{}
++}
+--- /dev/null
++++ b/dns/paxentry_test.go
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package dns
++import (
++ "net/netip"
++ "testing"
++ D "github.com/miekg/dns"
++)
++func TestPaxAddress(t *testing.T) {
++ const host="node.invalid"
++ for _,v:=range []struct{rr []string;want bool}{
++  {[]string{"node.invalid. 60 IN A 8.8.8.8"},true},
++  {[]string{"node.invalid. 60 IN A 1.1.1.1"},false},
++  {[]string{"stray.invalid. 60 IN A 8.8.8.8"},false},
++  {[]string{"node.invalid. 60 IN CNAME alias.invalid.","alias.invalid. 30 IN A 8.8.8.8"},true},
++  {[]string{"node.invalid. 60 IN CNAME alias.invalid.","alias.invalid. 30 IN CNAME node.invalid."},false},
++  {[]string{"node.invalid. 0 IN A 8.8.8.8"},false},
++  {[]string{"node.invalid. 30 IN A 10.11.12.13"},false},
++  {[]string{"node.invalid. 60 IN A 198.18.1.2"},false},
++ } {
++  q:=new(D.Msg);q.SetQuestion(D.Fqdn(host),D.TypeA)
++  r:=new(D.Msg);r.SetReply(q)
++  for _,line:=range v.rr{
++   rr,err:=D.NewRR(line);if err!=nil{t.Fatal(err)}
++   r.Answer=append(r.Answer,rr)
++  }
++  ip:=paxAddress(r,host,netip.MustParseAddr("1.1.1.1"))
++  if ip.IsValid()!=v.want {t.Error(v)}
++  r.Truncated=true
++  if paxAddress(r,host,netip.MustParseAddr("1.1.1.1")).IsValid(){t.Fatal("truncated")}
++ }
++}
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -366,4 +366,5 @@
+ 
+ 	ips = msgToIP(msg)
++	r.paxOffer(ctx, host, query, ips)
+ 	ipLength := len(ips)
+ 	if ipLength == 0 {
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -2,4 +2,5 @@
+ 
+ import (
++	"github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"fmt"
+@@ -126,5 +127,9 @@
+ 	defer cancel()
+ 
+-	delay, err := proxy.URLTest(ctx, url, expectedStatus)
++	testCtx, status := paxentry.Track(ctx)
++	delay, err := proxy.URLTest(testCtx, url, expectedStatus)
++	if len(expectedStatus) > 0 && !status.Load() {
++		delay = 0
++	}
+ 	if ctx.Err() != nil {
+ 		render.Status(r, http.StatusGatewayTimeout)
+--- /dev/null
++++ b/internal/paxentry/entry.go
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Package paxentry is compiled into Mihomo. It has no listener, timer loop or disk state.
++package paxentry
++
++import (
++ "context"
++ "crypto/sha256"
++ "errors"
++ "fmt"
++ "os"
++ "path/filepath"
++ "encoding/hex"
++ "io"
++ "net"
++ "net/netip"
++ "strings"
++ "sync"
++ "time"
++)
++
++// Optional exact host digest. Absent, invalid, or non-regular files disable the feature.
++var hostDigest=readDigest()
++func readDigest()string{
++ exe,err:=os.Executable()
++ if err!=nil{return ""}
++ p:=filepath.Join(filepath.Dir(exe),"paxentry.sha256")
++ st,err:=os.Lstat(p)
++ if err!=nil||!st.Mode().IsRegular()||st.Size()>66||st.Size()<64{return ""}
++ f,err:=os.Open(p);if err!=nil{return ""};defer f.Close()
++ now,err:=f.Stat();if err!=nil||!os.SameFile(st,now){return ""}
++ data,err:=io.ReadAll(io.LimitReader(f,67));if err!=nil||len(data)>66{return ""}
++ return parseDigest(string(data))
++}
++func parseDigest(s string)string{
++ s=strings.TrimSpace(s)
++ decoded,err:=hex.DecodeString(s)
++ if err!=nil||len(decoded)!=32{return ""}
++ return strings.ToLower(s)
++}
++const grace = 850*time.Millisecond
++const budget = 350*time.Millisecond
++const minimum = 650*time.Millisecond
++
++type dialFn func(context.Context,string,string)(net.Conn,error)
++type lookupFn func(context.Context) netip.Addr
++type key struct{}
++type ticket struct {
++ host string
++ announced chan offer
++ once sync.Once
++}
++type offer struct { primary netip.Addr; lookup lookupFn }
++type result struct { c net.Conn; err error; original bool }
++func normalized(s string) string {return strings.ToLower(strings.TrimSuffix(s,"."))}
++func eligible(s string) bool {
++ return fmt.Sprintf("%x",sha256.Sum256([]byte(normalized(s))))==hostDigest
++}
++
++var blocked = []netip.Prefix{
++ netip.MustParsePrefix("0.0.0.0/8"),netip.MustParsePrefix("100.64.0.0/10"),
++ netip.MustParsePrefix("192.0.0.0/24"),netip.MustParsePrefix("192.0.2.0/24"),
++ netip.MustParsePrefix("192.88.99.0/24"),netip.MustParsePrefix("198.18.0.0/15"),
++ netip.MustParsePrefix("198.51.100.0/24"),netip.MustParsePrefix("203.0.113.0/24"),
++ netip.MustParsePrefix("240.0.0.0/4"),
++}
++func Public(a netip.Addr) bool {
++ if !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() {return false}
++ for _,p:=range blocked {if p.Contains(a){return false}}
++ return true
++}
++
++// Offer is called by the actual resolver for this one lookup. Hosts overrides,
++// unrelated domains, literal addresses and resolvers without this hook never arm it.
++func Offer(ctx context.Context,host string,primary netip.Addr,lookup func(context.Context)netip.Addr) {
++ t,_:=ctx.Value(key{}).(*ticket)
++ if t==nil || t.host!=normalized(host) || !Public(primary) || lookup==nil {return}
++ t.once.Do(func(){t.announced<-offer{primary,lookup}})
++}
++
++type limiter struct {sync.Mutex; next time.Time; active int}
++var global limiter
++func (l *limiter) acquire() bool {
++ l.Lock(); defer l.Unlock()
++ if l.active>=2 || time.Now().Before(l.next){return false}
++ l.next=time.Now().Add(2*time.Second);l.active++
++ return true
++}
++func (l *limiter) release(){l.Lock();l.active--;l.Unlock()}
++
++func Dial(ctx context.Context, addr string, dial dialFn)(net.Conn,error){
++ if hostDigest=="" {return dial(ctx,"tcp",addr)}
++ host,port,e:=net.SplitHostPort(addr)
++ if e!=nil || !eligible(host) || port=="" {return dial(ctx,"tcp",addr)}
++ return race(ctx,addr,normalized(host),port,dial,grace,&global)
++}
++func race(parent context.Context,addr,host,port string,dial dialFn,delay time.Duration,limit *limiter)(net.Conn,error){
++ ctx,cancel:=context.WithCancel(parent);defer cancel()
++ t:=&ticket{host:host,announced:make(chan offer,1)}
++ reply:=make(chan result) // unbuffered: no successful loser can be stranded
++ deliver:=func(r result){
++  if r.c!=nil && r.err!=nil {r.c.Close();r.c=nil}
++  if r.c==nil && r.err==nil {r.err=errors.New("empty dial result")}
++  select {case reply<-r:case <-ctx.Done():if r.c!=nil{r.c.Close()}}
++ }
++ go func(){c,e:=dial(context.WithValue(ctx,key{},t),"tcp",addr);deliver(result{c,e,true})}()
++ var fallbackStarted bool
++ var start <-chan time.Time
++ var timer *time.Timer
++ defer func(){if timer!=nil{timer.Stop()}}()
++ var candidate offer
++ pending:=1
++ var firstErr error
++ for pending>0 {
++  select {
++  case <-ctx.Done():return nil,ctx.Err()
++  case candidate=<-t.announced:
++   timer=time.NewTimer(delay);start=timer.C
++  case <-start:
++   start=nil
++   if deadline,ok:=ctx.Deadline();ok && time.Until(deadline)<budget+minimum {continue}
++   if ctx.Err()!=nil || fallbackStarted || !limit.acquire(){continue}
++   fallbackStarted=true;pending++
++   go func(o offer){
++    defer limit.release()
++    small,stop:=context.WithTimeout(ctx,budget)
++    a:=o.lookup(small); expired:=small.Err()!=nil;stop()
++    if expired || !Public(a) || a==o.primary || ctx.Err()!=nil {
++     deliver(result{err:errors.New("no distinct eligible address")});return
++    }
++    if end,ok:=ctx.Deadline();ok && time.Until(end)<minimum {
++     deliver(result{err:context.DeadlineExceeded});return
++    }
++    c,e:=dial(ctx,"tcp",net.JoinHostPort(a.String(),port))
++    deliver(result{c,e,false})
++   }(candidate)
++  case r:=<-reply:
++   pending--
++   if r.original {firstErr=r.err}
++   if r.err==nil{
++    if ctx.Err()!=nil {r.c.Close();return nil,ctx.Err()}
++    return r.c,nil
++   }
++  }
++ }
++ return nil,firstErr
++}
+--- /dev/null
++++ b/internal/paxentry/entry_test.go
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import (
++ "context"
++ "errors"
++ "net"
++ "net/netip"
++ "sync/atomic"
++ "testing"
++ "time"
++)
++func TestPaxEntry(t *testing.T){
++ for _,s:=range []string{"127.0.0.1","10.0.0.2","100.64.0.1","198.18.0.9","198.19.255.254","192.0.2.1","::1","0.0.0.0","224.0.0.1","169.254.1.3"}{
++  if Public(netip.MustParseAddr(s)){t.Fatal(s)}
++ }
++ for _,mode:=range []string{"fast","same","private","no-alternate","wrong-host","rescue","backup-fails","cancel","limit","primary-wins"} {
++ t.Run(mode,func(t *testing.T){
++  ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second);defer cancel()
++  primary:=netip.MustParseAddr("1.1.1.1")
++  var attempts,lookups atomic.Int32
++  lim:=&limiter{}
++  if mode=="limit"{lim.next=time.Now().Add(time.Hour)}
++  stop:=errors.New("original unavailable")
++  const host="test.invalid"
++  const addr=host+":4321"
++  winner,peer:=net.Pipe()
++  defer winner.Close();defer peer.Close()
++  dial:=func(c context.Context,n,a string)(net.Conn,error){
++   if n!="tcp"{t.Error("changed transport")}
++   attempts.Add(1)
++   if a==addr{
++    h:=host;if mode=="wrong-host"{h="other.invalid"}
++    Offer(c,h,primary,func(ctx context.Context) netip.Addr{
++     lookups.Add(1)
++     switch mode{
++     case "same":return primary
++     case "private":return netip.MustParseAddr("198.18.0.9")
++     case "no-alternate":return netip.Addr{}
++     }
++     return netip.MustParseAddr("8.8.8.8")
++    })
++    if mode=="fast"{return winner,nil}
++    if mode=="cancel"{cancel();return nil,context.Canceled}
++    select{case <-c.Done():return nil,c.Err();case <-time.After(100*time.Millisecond):}
++    if mode=="primary-wins"{return winner,nil}
++    return nil,stop
++   }
++   if a!="8.8.8.8:4321"{t.Error("changed endpoint or port");return nil,stop}
++   if mode=="primary-wins"{<-c.Done();return nil,c.Err()}
++   if mode=="backup-fails"{return nil,errors.New("alternate unavailable")}
++   return winner,nil
++  }
++  c,e:=race(ctx,addr,host,"4321",dial,5*time.Millisecond,lim)
++  switch mode{
++  case "fast","primary-wins","rescue":if c!=winner||e!=nil{t.Fatal(e)}
++  case "cancel":if c!=nil||!errors.Is(e,context.Canceled){t.Fatal(e)}
++  default: if c!=nil||e!=stop{t.Fatal(e)}
++  }
++  if mode=="limit"||mode=="fast"||mode=="wrong-host" {if lookups.Load()!=0{t.Fatal("unnecessary DNS")}}
++  want:=int32(1);if mode=="rescue"||mode=="backup-fails"||mode=="primary-wins"{want=2}
++  if attempts.Load()!=want{t.Fatal(attempts.Load())}
++ })
++ }
++}
+--- /dev/null
++++ b/internal/paxentry/status.go
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "sync/atomic"
++)
++type statusKey struct{}
++// The caller reads only its own test, never a previous or concurrent history entry.
++func Track(ctx context.Context)(context.Context,*atomic.Bool){
++ result:=new(atomic.Bool)
++ return context.WithValue(ctx,statusKey{},result),result
++}
++func Record(ctx context.Context,ok bool){
++ if result,_:=ctx.Value(statusKey{}).(*atomic.Bool);result!=nil{result.Store(ok)}
++}
+--- /dev/null
++++ b/internal/paxentry/status_test.go
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import ("context";"testing";"strings")
++func TestPaxIsolation(t *testing.T){
++ ctx:=context.Background()
++ a,first:=Track(ctx);b,second:=Track(ctx)
++ Record(a,true);Record(b,false);Record(ctx,false)
++ if !first.Load()||second.Load(){t.Fatal("status crossed requests")}
++ d:=strings.Repeat("f",64)
++ if parseDigest(d+"\n")!=d||parseDigest(d[:60])!=""||parseDigest(d+"0")!=""||parseDigest(strings.Repeat("x",64))!=""{t.Fatal("invalid opt-in")}
++}
