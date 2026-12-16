@@ -3,7 +3,7 @@ set -euo pipefail
 export GOWORK=off GOTOOLCHAIN=local
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT/upstream"
-test "$(git rev-parse HEAD)" = 0455d0d28c4526937380505153e65a843d8612e8
+test "$(git rev-parse HEAD)" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 test -z "$(git status --porcelain)"
 git apply --check "$ROOT/core.patch"
 git apply "$ROOT/core.patch"
@@ -13,6 +13,21 @@ go test -count=1 -timeout=90s -race -v -run '^TestPax' ./internal/paxentry
 go test -mod=readonly -tags with_gvisor -count=1 -timeout=120s -run '^TestPax' ./dns ./adapter
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+# Verify the official compressed release before hashing the executable.
+# Do not execute the downloaded binary and do not include it in the output.
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 90 --retry 2 --max-filesize 24000000 \
+  'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-arm64-v1.19.35.gz' -o "$tmp/stock.gz"
+printf '%s  %s\n' 'c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94' "$tmp/stock.gz" | sha256sum -c -
+gzip -dc "$tmp/stock.gz" > "$tmp/stock"
+python3 - "$tmp/stock" "$tmp/official.txt" <<'PYSTOCK'
+import hashlib, pathlib, sys
+data=pathlib.Path(sys.argv[1]).read_bytes()
+if data[:6]!=bytes.fromhex("7f454c460201") or data[18:20]!=bytes.fromhex("b700") or b'vcs.revision=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0' not in data:
+    raise SystemExit('unexpected upstream image')
+record=f"v1.19.35 {len(data)} {hashlib.sha256(data).hexdigest()}"
+pathlib.Path(sys.argv[2]).write_text(record+"\n")
+print("OFFICIAL",record)
+PYSTOCK
 go test -mod=readonly -tags with_gvisor -c -o "$tmp/dnstest" ./dns
 python3 -c 'import hashlib;print(hashlib.sha256(b"fixture.invalid").hexdigest())' > "$tmp/paxentry.sha256"
 PAX_LAB_TEST_BINARY=1 "$tmp/dnstest" -test.run '^TestPaxIntegration$' -test.timeout=15s -test.v
@@ -23,7 +38,7 @@ mv "$tmp/disabled" "$tmp/paxentry.sha256"
 PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.34-entry-lab2' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab2' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -125,7 +140,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.34-entry-lab2 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab2 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -206,6 +221,6 @@ elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   exit 1
 fi
 gzip -n -9 mihomo
-cp "$ROOT/core.patch" "$ROOT/build.sh" "$ROOT/NOTES.md" "$ROOT/upstream/LICENSE" .
-if type sha256sum >/dev/null 2>&1; then sha256sum mihomo.gz core.patch build.sh NOTES.md LICENSE > SHA256SUMS; else shasum -a 256 mihomo.gz core.patch build.sh NOTES.md LICENSE > SHA256SUMS;fi
+cp "$tmp/official.txt" "$ROOT/core.patch" "$ROOT/build.sh" "$ROOT/NOTES.md" "$ROOT/upstream/LICENSE" .
+if type sha256sum >/dev/null 2>&1; then sha256sum mihomo.gz core.patch build.sh NOTES.md LICENSE official.txt > SHA256SUMS; else shasum -a 256 mihomo.gz core.patch build.sh NOTES.md LICENSE official.txt > SHA256SUMS;fi
 cat SHA256SUMS

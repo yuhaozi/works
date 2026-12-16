@@ -1,6 +1,6 @@
-# Mihomo v1.19.34 entry fallback experiment
+# Mihomo v1.19.35 entry fallback experiment
 
-The patch targets [commit 0455d0d](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8) under GPL-3.0. It changes the manual proxy delay endpoint to reject a mismatching explicit HTTP status, leaving scheduled URL checks and shared health history semantics alone. It also adds a disabled-by-default, single-host fallback for plain Shadowsocks TCP dials. No credentials or production endpoints are included.
+The patch targets [commit af0c8cd](https://github.com/MetaCubeX/mihomo/tree/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0) under GPL-3.0. It changes the manual proxy delay endpoint to reject a mismatching explicit HTTP status, leaving scheduled URL checks and shared health history semantics alone. It also adds a disabled-by-default, single-host fallback for plain Shadowsocks TCP dials. No credentials or production endpoints are included.
 
 For an isolated build use Go 1.26 with the unmodified source at that commit checked out in an empty sibling directory named `upstream` beside `build.sh`. Run `bash build.sh` from a disposable checkout. The script applies `core.patch` to that checkout, runs tests and builds for Linux ARM64. CI requires native ARM64 execution. It checks six combinations of expected and returned HTTP status through the controller and reads known response bodies through the mixed port over HTTP and CONNECT with a verified temporary test certificate. All origins are local and DIRECT. This does not simulate a remote provider or router firmware. No service or router is installed. Dependencies follow the pinned module files.
 
