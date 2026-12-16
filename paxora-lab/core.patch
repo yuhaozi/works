@@ -82,7 +82,7 @@
 + if mode!="off"&&mode!="on"{t.Skip("only run fixture binary")}
 + f:=&fixture{}
 + var wg sync.WaitGroup
-+ for range 3{
++ for i:=0;i<3;i++{
 +  ps:=make([]C.Proxy,47)
 +  for i:=range ps{ps[i]=f}
 +  h:=NewHealthCheck(ps,"https://fixture.invalid",500,60,false,nil)
@@ -342,12 +342,12 @@
 +func TestPaxLoad(t *testing.T){
 + g:=pool{slots:make(chan struct{},4)}
 + done:=make(chan bool,423)
-+ for range 423{go func(){
++ for i:=0;i<423;i++{go func(){
 +  release,ok:=g.enter(context.Background())
 +  if ok{time.Sleep(time.Millisecond*3);release()}
 +  done<-ok
 + }()}
-+ for range 423{if !<-done{t.Fatal("lost request")}}
++ for i:=0;i<423;i++{if !<-done{t.Fatal("lost request")}}
 + if g.peak!=4||g.finished!=423||g.live!=0||g.queued<1{t.Fatal(g.peak,g.finished,g.live)}
 + t.Logf("completed %d tasks; peak %d; queued %d",g.finished,g.peak,g.queued)
 +}
