@@ -7,10 +7,10 @@ test "$(git rev-parse HEAD)" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 test -z "$(git status --porcelain)"
 git apply --check "$ROOT/core.patch"
 git apply "$ROOT/core.patch"
-gofmt -w adapter/adapter.go adapter/outbound/shadowsocks.go adapter/pax_test.go adapter/outbound/pax*_test.go dns/resolver.go dns/pax*.go hub/route/proxies.go internal/paxentry/*.go
+gofmt -w adapter/outbound/shadowsocks.go adapter/outbound/pax*_test.go component/dialer/dialer.go hub/route/proxies.go internal/paxentry/*.go
 go version
 go test -count=1 -timeout=90s -race -v -run '^TestPax' ./internal/paxentry
-go test -mod=readonly -tags with_gvisor -count=1 -timeout=120s -run '^TestPax' ./dns ./adapter
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 # Verify the official compressed release before hashing the executable.
@@ -28,9 +28,9 @@ record=f"v1.19.35 {len(data)} {hashlib.sha256(data).hexdigest()}"
 pathlib.Path(sys.argv[2]).write_text(record+"\n")
 print("OFFICIAL",record)
 PYSTOCK
-go test -mod=readonly -tags with_gvisor -c -o "$tmp/dnstest" ./dns
+
 python3 -c 'import hashlib;print(hashlib.sha256(b"fixture.invalid").hexdigest())' > "$tmp/paxentry.sha256"
-PAX_LAB_TEST_BINARY=1 "$tmp/dnstest" -test.run '^TestPaxIntegration$' -test.timeout=15s -test.v
+
 go test -mod=readonly -tags with_gvisor -c -o "$tmp/sstest" ./adapter/outbound
 mv "$tmp/paxentry.sha256" "$tmp/disabled"
 PAX_PATH_TEST=off "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
@@ -38,7 +38,7 @@ mv "$tmp/disabled" "$tmp/paxentry.sha256"
 PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab2' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab3' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -107,7 +107,7 @@ def run(binary, directory):
                 raise RuntimeError("stats status")
             print("anonymous counters default off verified")
             base = f"http://{local}:{origin.server_port}"
-            for actual,expected,want in [(200,"200",200),(403,"200",503),(503,"200",503),
+            for actual,expected,want in [(200,"200",200),(403,"200",200),(503,"200",200),
                                          (204,"200-204",200),(403,"*",200),(403,"",200)]:
                 params = urlencode({"timeout":3000,"url":base+"/"+str(actual),"expected":expected})
                 code,data = control("/proxies/DIRECT/delay?"+params)
@@ -140,7 +140,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab2 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab3 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')

@@ -1,17 +1,3 @@
---- a/adapter/adapter.go
-+++ b/adapter/adapter.go
-@@ -2,4 +2,5 @@
- 
- import (
-+	"github.com/metacubex/mihomo/internal/paxentry"
- 	"context"
- 	"encoding/json"
-@@ -275,4 +276,5 @@
- 
- 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-+	paxentry.Record(ctx, satisfied)
- 	t = uint16(time.Since(start) / time.Millisecond)
- 	if t == 0 {
 --- /dev/null
 +++ b/adapter/outbound/pax_export_test.go
 @@ -0,0 +1,10 @@
@@ -38,6 +24,8 @@
 + "errors"
 + "io"
 + "net"
++ "net/netip"
++ "github.com/metacubex/mihomo/internal/paxentry"
 + "os"
 + "sync/atomic"
 + "testing"
@@ -63,7 +51,7 @@
 +  srv:=&D.Server{PacketConn:pc,Handler:D.HandlerFunc(func(w D.ResponseWriter,q *D.Msg){
 +   if len(q.Question)!=1 || q.Question[0].Name!=host+"." || q.Question[0].Qtype!=D.TypeA {return}
 +   ip:="1.1.1.1"
-+   if stalled.Load(){ip="8.8.8.8";queries.Add(1)}
++   if stalled.Load(){queries.Add(1)}
 +   rr,err:=D.NewRR(host+". 60 IN A "+ip);if err!=nil{t.Error(err);return}
 +   a:=new(D.Msg);a.SetReply(q);a.Answer=[]D.RR{rr}
 +   _=w.WriteMsg(a)
@@ -91,24 +79,21 @@
 + drained:=make(chan struct{})
 + go func(){n,_:=io.Copy(io.Discard,peer);wire.Store(n);close(drained)}()
 + ss.PaxLabTransport(func(c context.Context,network,addr string)(net.Conn,error){
-+  switch addr{
-+  case "1.1.1.1:4321":
-+   if primary.Add(1)!=1{return nil,errors.New("duplicate first dial")}
++  if addr!="1.1.1.1:4321" {t.Error("unexpected address");return nil, errors.New("destination changed")}
++  if primary.Add(1)==1 {
 +   stalled.Store(true);defer close(done)
-+   select {case <-c.Done():return nil,c.Err();case <-time.After(1900*time.Millisecond):return nil,errors.New("simulated timeout")}
-+  case "8.8.8.8:4321":
-+   secondary.Add(1);return client,nil
++   select {case <-c.Done():return nil,c.Err();case <-time.After(2400*time.Millisecond):return nil,errors.New("simulated timeout")}
 +  }
-+  t.Error("unexpected transport address");return nil,errors.New("unexpected address")
++  secondary.Add(1);return client,nil
 + })
-+ con,e:=ss.DialContext(ctx,&C.Metadata{Host:"destination.invalid",DstPort:443})
-+ if primary.Load()!=1 {t.Fatal("primary was not attempted exactly once")}
++ con,e:=ss.DialContext(ctx,&C.Metadata{Host:"destination.invalid",DstPort:443,NetWork:C.TCP,Type:C.HTTPS,SrcIP:netip.MustParseAddr("10.0.0.1"),SrcPort:43210})
++
 + if mode=="off" {
-+  if e==nil||queries.Load()!=0||secondary.Load()!=0{t.Fatal("unarmed path modified")}
++  if primary.Load()!=1||e==nil||queries.Load()!=0||secondary.Load()!=0{t.Fatal("unarmed path modified")}
 +  t.Log("unarmed: one stalled attempt, no alternate queries or connections")
 +  return
 + }
-+ if e!=nil||secondary.Load()!=1||queries.Load()<1{t.Fatal("backup not used",e)}
++ if e!=nil||primary.Load()!=2||secondary.Load()!=1||queries.Load()!=0{t.Fatal("backup not used",e)}
 + defer con.Close()
 + _=con.SetWriteDeadline(time.Now().Add(time.Second))
 + if _,e=con.Write([]byte("fixture"));e!=nil{t.Fatal(e)}
@@ -118,342 +103,89 @@
 + select{case <-done:case <-ctx.Done():t.Fatal("primary not cancelled")}
 + ips,e=r.LookupIPv4(ctx,host)
 + if e!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Fatal("cache changed")}
-+ t.Log("armed: Shadowsocks -> dialer -> local UDP resolvers -> one same-port alternate -> encrypted pipe; first cached answer retained")
++ if paxentry.Stats()!="true 1 1 1 1 0"{t.Fatal(paxentry.Stats())}
++ t.Log("armed: Shadowsocks -> dialer -> local UDP resolvers -> one same-address same-port second socket -> encrypted pipe; first cached answer retained")
 +}
 --- a/adapter/outbound/shadowsocks.go
 +++ b/adapter/outbound/shadowsocks.go
-@@ -2,4 +2,5 @@
+@@ -1,6 +1,7 @@
+ package outbound
  
  import (
-+	"github.com/metacubex/mihomo/internal/paxentry"
++ "github.com/metacubex/mihomo/internal/paxentry"
  	"context"
  	"fmt"
-@@ -215,4 +216,8 @@
- 	if ss.kcptunClient != nil {
- 		return ss.kcptunClient.OpenStream(ctx, ss.listenPacketContext)
-+	}
-+	if o := ss.option; o != nil && o.DialerForAPI == nil && o.DialerProxy == "" &&
-+		!o.TFO && !o.MPTCP && o.Plugin == "" && !o.UDPOverTCP {
-+		return paxentry.Dial(ctx, ss.addr, ss.dialer.DialContext)
- 	}
- 	return ss.dialer.DialContext(ctx, "tcp", ss.addr)
---- /dev/null
-+++ b/adapter/pax_test.go
-@@ -0,0 +1,37 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package adapter_test
-+import (
-+ "context"
-+ "net/http"
-+ "net/http/httptest"
-+ "strconv"
-+ "testing"
-+ "time"
-+ "github.com/metacubex/mihomo/adapter"
-+ "github.com/metacubex/mihomo/adapter/outbound"
-+ "github.com/metacubex/mihomo/common/utils"
-+ "github.com/metacubex/mihomo/internal/paxentry"
-+)
-+func TestPaxActualURL(t *testing.T){
-+ srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-+  if r.Method!="HEAD"{t.Error(r.Method)}
-+  code,_:=strconv.Atoi(r.URL.Path[1:]);w.WriteHeader(code)
-+ }))
-+ defer srv.Close()
-+ original:=adapter.UnifiedDelay.Load()
-+ defer adapter.UnifiedDelay.Store(original)
-+ p:=adapter.NewProxy(outbound.NewDirect())
-+ for _,u:=range []bool{false,true}{
-+  adapter.UnifiedDelay.Store(u)
-+  for _,tc:=range []struct{path,expected string;pass bool}{
-+   {"/200","200",true},{"/403","200",false},{"/503","200",false},{"/204","200-204",true},{"/403","*",true},
-+  }{
-+   url:=srv.URL+tc.path
-+   exp,err:=utils.NewUnsignedRanges[uint16](tc.expected);if err!=nil{t.Fatal(err)}
-+   ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second)
-+   c,b:=paxentry.Track(ctx)
-+   d,e:=p.URLTest(c,url,exp);cancel()
-+   if e!=nil||d==0||b.Load()!=tc.pass||p.AliveForTestUrl(url)!=tc.pass{t.Fatalf("status %s expected %s unified %v, d=%d error=%v",tc.path,tc.expected,u,d,e)}
-+  }
-+ }
-+}
---- /dev/null
-+++ b/dns/pax_integration_test.go
-@@ -0,0 +1,58 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package dns
-+import(
-+ "context"
-+ "net"
-+ "os"
-+ "sync/atomic"
-+ "testing"
-+ "time"
-+ "github.com/metacubex/mihomo/internal/paxentry"
-+ D "github.com/miekg/dns"
-+)
-+type paxFixture struct{ address string; hits atomic.Int32 }
-+func (p *paxFixture) Address() string{return "fixture"}
-+func (p *paxFixture) ResetConnection(){}
-+func (p *paxFixture) ExchangeContext(ctx context.Context,q *D.Msg)(*D.Msg,error){
-+ p.hits.Add(1)
-+ a:=new(D.Msg);a.SetReply(q)
-+ rr,e:=D.NewRR(q.Question[0].Name+" 60 IN A "+p.address)
-+ if e!=nil{return nil,e}
-+ a.Answer=[]D.RR{rr}
-+ return a,nil
-+}
-+func TestPaxIntegration(t *testing.T){
-+ if os.Getenv("PAX_LAB_TEST_BINARY")!="1"{t.Skip("runs in a dedicated disposable test directory")}
-+ const host="fixture.invalid"
-+ const addr=host+":4321"
-+ a:=&paxFixture{address:"1.1.1.1"}
-+ b:=&paxFixture{address:"8.8.8.8"}
-+ r:=&Resolver{main:[]dnsClient{a,b},cache:Config{}.newCache()}
-+ ctx,cancel:=context.WithTimeout(context.Background(),4*time.Second);defer cancel()
-+ q:=new(D.Msg);q.SetQuestion(D.Fqdn(host),D.TypeA)
-+ cached,e:=a.ExchangeContext(ctx,q);if e!=nil{t.Fatal(e)}
-+ putMsgToCache(r.cache,q.Question[0],cached)
-+ done:=make(chan struct{})
-+ client,peer:=net.Pipe();defer client.Close();defer peer.Close()
-+ var calls atomic.Int32
-+ dial:=func(c context.Context,n,dest string)(net.Conn,error){
-+  calls.Add(1)
-+  if n!="tcp"{t.Errorf("unexpected transport %s",n)}
-+  switch dest{
-+  case addr:
-+   defer close(done)
-+   ips,err:=r.LookupIPv4(c,host)
-+   if err!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Errorf("primary lookup changed");return nil,context.Canceled}
-+   <-c.Done()
-+   return nil,c.Err()
-+  case "8.8.8.8:4321":
-+   return client,nil
-+  default:t.Errorf("unexpected destination %s",dest);return nil,context.Canceled
-+  }
-+ }
-+ conn,err:=paxentry.Dial(ctx,addr,dial)
-+ if err!=nil||conn!=client||calls.Load()!=2||b.hits.Load()!=1{t.Fatalf("fallback failed, attempts %d, error %v",calls.Load(),err)}
-+ select{case <-done:case <-time.After(time.Second):t.Fatal("original still pending")}
-+ ips,err:=r.LookupIPv4(ctx,host)
-+ if err!=nil||len(ips)!=1||ips[0].String()!="1.1.1.1"{t.Fatal("resolver cache changed")}
-+}
---- /dev/null
-+++ b/dns/paxentry.go
-@@ -0,0 +1,71 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package dns
-+
-+import (
-+ "context"
-+ "net/netip"
-+ "strings"
-+
-+ "github.com/metacubex/mihomo/internal/paxentry"
-+ D "github.com/miekg/dns"
-+)
-+
-+// The controller and LAN DNS replies are never rewritten. A single-use callback
-+// belongs only to the current SS TCP dial and the same resolver instance.
-+func (r *Resolver) paxOffer(ctx context.Context,host string,q *D.Msg,ips []netip.Addr){
-+ if r.ipv6 || len(ips)!=1 || len(q.Question)!=1 || q.Question[0].Qtype!=D.TypeA ||
-+  len(r.main)<2 || len(r.main)>3 || len(r.fallback)!=0 || len(r.policy)!=0 {return}
-+ primary:=ips[0].Unmap()
-+ paxentry.Offer(paxentry.WithSource(ctx,r),host,primary,func(short context.Context) netip.Addr{
-+  answers:=make(chan netip.Addr,len(r.main))
-+  for _,up:=range r.main{
-+   query:=new(D.Msg)
-+   query.SetQuestion(D.Fqdn(host),D.TypeA)
-+   go func(client dnsClient,request *D.Msg){
-+    var next netip.Addr
-+    if short.Err()==nil{
-+     res,err:=client.ExchangeContext(short,request)
-+     if err==nil{next=paxAddress(res,host,primary)}
-+    }
-+    answers<-next
-+   }(up,query)
-+  }
-+  for range r.main{
-+   select {
-+   case <-short.Done():return netip.Addr{}
-+   case ip:=<-answers:if ip.IsValid(){return ip}
-+   }
-+  }
-+  return netip.Addr{}
-+ })
-+}
-+
-+// Accept only an A owner reached by the original question's CNAME chain.
-+func paxAddress(msg *D.Msg,host string,primary netip.Addr) netip.Addr{
-+ if msg==nil || !msg.Response || msg.Truncated || msg.Rcode!=D.RcodeSuccess ||
-+  len(msg.Question)!=1 || msg.Question[0].Qclass!=D.ClassINET ||
-+  msg.Question[0].Qtype!=D.TypeA || !strings.EqualFold(msg.Question[0].Name,D.Fqdn(host)) {return netip.Addr{}}
-+ name:=D.Fqdn(host)
-+ for i:=0;i<9;i++{
-+  target:="";var answer netip.Addr
-+  for _,rr:=range msg.Answer{
-+   h:=rr.Header()
-+   if !strings.EqualFold(h.Name,name) || h.Class!=D.ClassINET {continue}
-+   switch v:=rr.(type){
-+   case *D.CNAME:
-+    if h.Ttl==0 || v.Target=="" || (target!="" && !strings.EqualFold(target,v.Target)){return netip.Addr{}}
-+    target=v.Target
-+   case *D.A:
-+    if h.Ttl==0 {return netip.Addr{}}
-+    ip,ok:=netip.AddrFromSlice(v.A)
-+    ip=ip.Unmap()
-+    if !ok || !paxentry.Public(ip) {return netip.Addr{}}
-+    if ip!=primary && !answer.IsValid(){answer=ip}
-+   }
-+  }
-+  if target=="" {return answer}
-+  if answer.IsValid(){return netip.Addr{}}
-+  name=target
-+ }
-+ return netip.Addr{}
-+}
---- /dev/null
-+++ b/dns/paxentry_test.go
-@@ -0,0 +1,31 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package dns
-+import (
-+ "net/netip"
-+ "testing"
-+ D "github.com/miekg/dns"
-+)
-+func TestPaxAddress(t *testing.T) {
-+ const host="node.invalid"
-+ for _,v:=range []struct{rr []string;want bool}{
-+  {[]string{"node.invalid. 60 IN A 8.8.8.8"},true},
-+  {[]string{"node.invalid. 60 IN A 1.1.1.1"},false},
-+  {[]string{"stray.invalid. 60 IN A 8.8.8.8"},false},
-+  {[]string{"node.invalid. 60 IN CNAME alias.invalid.","alias.invalid. 30 IN A 8.8.8.8"},true},
-+  {[]string{"node.invalid. 60 IN CNAME alias.invalid.","alias.invalid. 30 IN CNAME node.invalid."},false},
-+  {[]string{"node.invalid. 0 IN A 8.8.8.8"},false},
-+  {[]string{"node.invalid. 30 IN A 10.11.12.13"},false},
-+  {[]string{"node.invalid. 60 IN A 198.18.1.2"},false},
-+ } {
-+  q:=new(D.Msg);q.SetQuestion(D.Fqdn(host),D.TypeA)
-+  r:=new(D.Msg);r.SetReply(q)
-+  for _,line:=range v.rr{
-+   rr,err:=D.NewRR(line);if err!=nil{t.Fatal(err)}
-+   r.Answer=append(r.Answer,rr)
-+  }
-+  ip:=paxAddress(r,host,netip.MustParseAddr("1.1.1.1"))
-+  if ip.IsValid()!=v.want {t.Error(v)}
-+  r.Truncated=true
-+  if paxAddress(r,host,netip.MustParseAddr("1.1.1.1")).IsValid(){t.Fatal("truncated")}
-+ }
-+}
---- a/dns/resolver.go
-+++ b/dns/resolver.go
-@@ -366,4 +366,5 @@
+ 	"net"
+@@ -220,7 +221,13 @@
  
- 	ips = msgToIP(msg)
-+	r.paxOffer(ctx, host, query, ips)
- 	ipLength := len(ips)
- 	if ipLength == 0 {
+ // DialContext implements C.ProxyAdapter
+ func (ss *ShadowSocks) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+-	c, err := ss.dialContext(ctx)
++	if o := ss.option; o != nil && o.DialerForAPI == nil && o.DialerProxy == "" &&
++ !o.TFO && !o.MPTCP && o.Plugin == "" && !o.UDPOverTCP && ss.kcptunClient==nil &&
++ metadata.NetWork==C.TCP && metadata.DstPort==443 &&
++ (metadata.Type==C.HTTP || metadata.Type==C.HTTPS || metadata.Type==C.REDIR) {
++  ctx=paxentry.Attach(ctx,ss.addr,metadata.SrcIP.Unmap(),metadata.SrcPort,metadata.Type!=C.REDIR)
++ }
++ c, err := ss.dialContext(ctx)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
+ 	}
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -1,6 +1,7 @@
+ package dialer
+ 
+ import (
++ "github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -52,10 +53,16 @@
+ 
+ 	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
+ 	if err != nil {
+-		return nil, err
+-	}
+-
+-	tcpConcurrent := GetTcpConcurrent()
++  paxentry.ResolutionError(ctx,address)
++  return nil,err
++ }
++ if (network=="tcp" || network=="tcp4") && !opt.tfo && !opt.mpTcp && len(ips)==1 && paxentry.Selected(ctx,address,ips[0]) {
++   ip:=ips[0]
++   return paxentry.Dial(ctx,address,func(c context.Context)(net.Conn,error){
++    return dialContext(c,network,ip,port,opt)
++   })
++ }
++ tcpConcurrent := GetTcpConcurrent()
+ 
+ 	switch network {
+ 	case "tcp4", "tcp6", "udp4", "udp6":
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
-@@ -2,4 +2,5 @@
+@@ -1,6 +1,7 @@
+ package route
  
  import (
-+	"github.com/metacubex/mihomo/internal/paxentry"
++ "github.com/metacubex/mihomo/internal/paxentry"
  	"context"
  	"fmt"
-@@ -68,4 +69,5 @@
+ 	"strconv"
+@@ -67,6 +68,10 @@
+ }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
-+ if r.URL.Query().Get("entry-stats")=="1" { w.Header().Set("X-Entry-Stats",paxentry.Stats()) }
++ if r.URL.Query().Get("entry-stats")=="1" {
++  w.Header().Set("X-Entry-Stats",paxentry.Stats())
++  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
++ }
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
-@@ -126,5 +128,9 @@
- 	defer cancel()
- 
--	delay, err := proxy.URLTest(ctx, url, expectedStatus)
-+	testCtx, status := paxentry.Track(ctx)
-+	delay, err := proxy.URLTest(testCtx, url, expectedStatus)
-+	if len(expectedStatus) > 0 && !status.Load() {
-+		delay = 0
-+	}
- 	if ctx.Err() != nil {
- 		render.Status(r, http.StatusGatewayTimeout)
---- /dev/null
-+++ b/internal/paxentry/burst_test.go
-@@ -0,0 +1,69 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package paxentry
-+
-+import (
-+ "context"
-+ "net"
-+ "net/netip"
-+ "sync"
-+ "sync/atomic"
-+ "testing"
-+ "time"
-+)
-+
-+func TestPaxBurst(t *testing.T){
-+ l:=new(limiter)
-+ owner:=new(int)
-+ primary:=netip.MustParseAddr("1.1.1.1")
-+ other:=netip.MustParseAddr("8.8.8.8")
-+ var lookups,second atomic.Int32
-+ gate:=make(chan struct{})
-+ ctx,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
-+ const endpoint="fixture.invalid:4321"
-+ dial:=func(c context.Context,n,dest string)(net.Conn,error){
-+  if dest==endpoint {
-+   Offer(WithSource(c,owner),"fixture.invalid",primary,func(short context.Context)netip.Addr{
-+    lookups.Add(1)
-+    select {case <-gate:return other;case <-short.Done():return netip.Addr{}}
-+   })
-+   <-c.Done();return nil,c.Err()
-+  }
-+  if dest!="8.8.8.8:4321"{t.Error("changed address");return nil,context.Canceled}
-+  second.Add(1)
-+  a,b:=net.Pipe();b.Close();return a,nil
-+ }
-+ var wg sync.WaitGroup
-+ for i:=0;i<3;i++{
-+  wg.Add(1)
-+  go func(){defer wg.Done()
-+   c,e:=race(ctx,endpoint,"fixture.invalid","4321",dial,5*time.Millisecond,l)
-+   if e!=nil{t.Error(e);return};c.Close()
-+  }()
-+ }
-+ limit:=time.Now().Add(250*time.Millisecond)
-+ for time.Now().Before(limit){l.Lock();n:=l.active;l.Unlock();if n==3{break};time.Sleep(time.Millisecond)}
-+ close(gate)
-+ wg.Wait()
-+ if lookups.Load()!=1||second.Load()!=3{t.Fatal("unexpected counts",lookups.Load(),second.Load())}
-+ t.Log("three concurrent dials recovered with one shared lookup")
-+}
-+
-+func TestPaxFlightBoundaries(t *testing.T){
-+ l:=new(limiter)
-+ a,b:=new(int),new(int)
-+ o:=offer{primary:netip.MustParseAddr("1.1.1.1"),resolver:a}
-+ f,first:=l.acquire(o,"a:1")
-+ if f==nil||!first{t.Fatal("missing leader")}
-+ defer l.release()
-+ other:=o;other.resolver=b
-+ changed:=o;changed.primary=netip.MustParseAddr("8.8.8.8")
-+ for _,v:=range []struct{o offer;name string}{{other,"a:1"},{o,"a:2"},{changed,"a:1"}}{
-+  if x,_:=l.acquire(v.o,v.name);x!=nil{t.Fatal("unrelated client joined")}
-+ }
-+ for i:=0;i<2;i++{
-+  x,first:=l.acquire(o,"a:1");if x!=f||first{t.Fatal("incorrect follower")};l.release()
-+ }
-+ if x,_:=l.acquire(o,"a:1");x!=nil{t.Fatal("fourth fallback")}
-+ l.publish(f,netip.Addr{})
-+ if x,_:=l.acquire(o,"a:1");x!=nil{t.Fatal("reused completed flight")}
-+}
+ }
 --- /dev/null
 +++ b/internal/paxentry/entry.go
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,170 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Package paxentry is compiled into Mihomo. It has no listener, timer loop or disk state.
 +package paxentry
@@ -504,24 +236,6 @@
 + if err!=nil||len(decoded)!=32{return ""}
 + return strings.ToLower(s)
 +}
-+const grace = 850*time.Millisecond
-+const budget = 350*time.Millisecond
-+const minimum = 650*time.Millisecond
-+
-+type dialFn func(context.Context,string,string)(net.Conn,error)
-+type lookupFn func(context.Context) netip.Addr
-+type key struct{}
-+type ticket struct {
-+ host string
-+ announced chan offer
-+ once sync.Once
-+}
-+type offer struct { primary netip.Addr; lookup lookupFn; resolver any }
-+var attempted,available,rechecks,alternate,won atomic.Uint64
-+func Stats() string {
-+ return fmt.Sprintf("%t %d %d %d %d %d",hostDigest!="",attempted.Load(),available.Load(),rechecks.Load(),alternate.Load(),won.Load())
-+}
-+type result struct { c net.Conn; err error; original bool }
 +func normalized(s string) string {return strings.ToLower(strings.TrimSuffix(s,"."))}
 +func eligible(s string) bool {
 + return fmt.Sprintf("%x",sha256.Sum256([]byte(normalized(s))))==hostDigest
@@ -540,220 +254,174 @@
 + return true
 +}
 +
-+// Offer is called by the actual resolver for this one lookup. Hosts overrides,
-+// unrelated domains, literal addresses and resolvers without this hook never arm it.
-+func Offer(ctx context.Context,host string,primary netip.Addr,lookup func(context.Context)netip.Addr) {
++// Foreground only. The existing dial context owns the entire time budget.
++type key struct{}
++type ticket struct{ addr, id string; begin time.Time }
++var matches,ready,started,wins,skipped atomic.Uint64
++func Stats()string{return fmt.Sprintf("%t %d %d %d %d %d",hostDigest!="",matches.Load(),ready.Load(),started.Load(),wins.Load(),skipped.Load())}
++
++type event struct{id, report string; at time.Time}
++var history struct{sync.Mutex; items [128]event; n int}
++func publish(t *ticket,phase string,pre,tcp time.Duration,n int){
++ if t.id==""{return}
++ history.Lock();defer history.Unlock()
++ history.items[history.n]=event{t.id,fmt.Sprintf("%s %d %d %d",phase,pre.Milliseconds(),tcp.Milliseconds(),n),time.Now()}
++ history.n=(history.n+1)%len(history.items)
++}
++// Look up only the most recent observation with a matching client socket digest.
++func Trace(id string)string{
++ if len(id)==64{
++  history.Lock();defer history.Unlock()
++  for i:=1;i<=len(history.items);i++{
++   e:=history.items[(history.n+len(history.items)-i)%len(history.items)]
++   if e.id==id && time.Since(e.at)<20*time.Second{return e.report}
++  }
++ }
++ return "UNKNOWN 0 0 0"
++}
++func Attach(ctx context.Context,addr string,ip netip.Addr,port uint16,report bool)context.Context{
++ if hostDigest==""||!ip.Is4()||!ip.IsPrivate()||port==0{return ctx}
++ host,_,e:=net.SplitHostPort(addr)
++ if e!=nil || !eligible(host){return ctx}
++ if _,e:=netip.ParseAddr(host);e==nil{return ctx}
++ t:=&ticket{addr:addr,begin:time.Now()}
++ if report{t.id=fmt.Sprintf("%x",sha256.Sum256([]byte(netip.AddrPortFrom(ip,port).String())))}
++ matches.Add(1)
++ return context.WithValue(ctx,key{},t)
++}
++func Selected(ctx context.Context,addr string,ip netip.Addr) bool{
 + t,_:=ctx.Value(key{}).(*ticket)
-+ if t==nil || t.host!=normalized(host) || !Public(primary) || lookup==nil {return}
-+ t.once.Do(func(){
-+  available.Add(1)
-+  t.announced<-offer{primary,lookup,ctx.Value(sourceKey{})}
-+ })
++ return t!=nil && t.addr==addr && Public(ip)
 +}
-+
-+// A resolver may share one short lookup across a small burst of dials.
-+// Do not retain answers beyond the flight or copy them into any DNS cache.
-+type sourceKey struct{}
-+func WithSource(ctx context.Context, source any) context.Context {
-+ if _,ok:=ctx.Value(key{}).(*ticket); !ok {return ctx}
-+ return context.WithValue(ctx,sourceKey{},source)
++func ResolutionError(ctx context.Context,addr string){
++ if t,_:=ctx.Value(key{}).(*ticket);t!=nil&&t.addr==addr{publish(t,"RESOLVE",time.Since(t.begin),0,0)}
 +}
-+type flight struct {
-+ owner any
-+ original netip.Addr
-+ dest string
-+ done chan struct{}
-+ addr netip.Addr
-+ seen int
++type gate struct{sync.Mutex; active int; next time.Time; pending atomic.Int32}
++func(g *gate)take()bool{
++ g.Lock();defer g.Unlock()
++ if g.active>=2||g.pending.Load()>4||time.Now().Before(g.next){return false}
++ g.active++;g.next=time.Now().Add(time.Second)
++ return true
 +}
-+type limiter struct {sync.Mutex; next time.Time; active int; current *flight}
-+var global limiter
-+func (l *limiter) acquire(o offer,dest string)(*flight,bool) {
-+ l.Lock(); defer l.Unlock()
-+ if l.active>=3{return nil,false}
-+ if f:=l.current; f!=nil && f.seen<3 && o.resolver!=nil && f.owner==o.resolver && f.original==o.primary && f.dest==dest {
-+  l.active++;f.seen++
-+  return f,false
-+ }
-+ if time.Now().Before(l.next){return nil,false}
-+ l.next=time.Now().Add(2*time.Second);l.active++
-+ l.current=&flight{owner:o.resolver,original:o.primary,dest:dest,done:make(chan struct{}),seen:1}
-+ return l.current,true
++func(g *gate)done(){g.Lock();g.active--;g.Unlock()}
++var global gate
++type call func(context.Context)(net.Conn,error)
++func Dial(ctx context.Context,addr string,f call)(net.Conn,error){
++ t,_:=ctx.Value(key{}).(*ticket)
++ if t==nil || t.addr!=addr{return f(ctx)}
++ ready.Add(1)
++ return race(ctx,t,f,1250*time.Millisecond,&global)
 +}
-+func (l *limiter) publish(f *flight,ip netip.Addr) {
-+ l.Lock()
-+ if l.current==f {l.current=nil}
-+ f.addr=ip;close(f.done)
-+ l.Unlock()
-+}
-+func (l *limiter) release(){l.Lock();l.active--;l.Unlock()}
-+
-+func Dial(ctx context.Context, addr string, dial dialFn)(net.Conn,error){
-+ if hostDigest=="" {return dial(ctx,"tcp",addr)}
-+ host,port,e:=net.SplitHostPort(addr)
-+ if e!=nil || !eligible(host) || port=="" {return dial(ctx,"tcp",addr)}
-+ attempted.Add(1)
-+ return race(ctx,addr,normalized(host),port,dial,grace,&global)
-+}
-+func race(parent context.Context,addr,host,port string,dial dialFn,delay time.Duration,limit *limiter)(net.Conn,error){
++func race(parent context.Context,t *ticket,f call,wait time.Duration,g *gate)(net.Conn,error){
++ start:=time.Now()
++ g.pending.Add(1);defer g.pending.Add(-1)
 + ctx,cancel:=context.WithCancel(parent);defer cancel()
-+ t:=&ticket{host:host,announced:make(chan offer,1)}
-+ reply:=make(chan result) // unbuffered: no successful loser can be stranded
-+ deliver:=func(r result){
-+  if r.c!=nil && r.err!=nil {r.c.Close();r.c=nil}
-+  if r.c==nil && r.err==nil {r.err=errors.New("empty dial result")}
-+  select {case reply<-r:case <-ctx.Done():if r.c!=nil{r.c.Close()}}
++ type result struct{conn net.Conn;err error;second bool}
++ answers:=make(chan result)
++ run:=func(second bool){
++  if second{defer g.done()}
++  c,e:=f(ctx)
++  if c!=nil&&e!=nil{c.Close();c=nil}
++  if c==nil&&e==nil{e=errors.New("empty connect result")}
++  select{case answers<-result{c,e,second}:case <-ctx.Done():if c!=nil{c.Close()}}
 + }
-+ go func(){c,e:=dial(context.WithValue(ctx,key{},t),"tcp",addr);deliver(result{c,e,true})}()
-+ var fallbackStarted bool
-+ var start <-chan time.Time
-+ var timer *time.Timer
-+ defer func(){if timer!=nil{timer.Stop()}}()
-+ var candidate offer
++ if err:=ctx.Err();err!=nil{return nil,err}
++ go run(false)
++ timer:=time.NewTimer(wait);defer timer.Stop()
++ phase:="FAILED"
++ count:=1
++ defer func(){publish(t,phase,start.Sub(t.begin),time.Since(start),count)}()
++ var original error
 + pending:=1
-+ var firstErr error
-+ for pending>0 {
-+  select {
-+  case <-ctx.Done():return nil,ctx.Err()
-+  case candidate=<-t.announced:
-+   timer=time.NewTimer(delay);start=timer.C
-+  case <-start:
-+   start=nil
-+   if deadline,ok:=ctx.Deadline();ok && time.Until(deadline)<budget+minimum {continue}
-+   if ctx.Err()!=nil || fallbackStarted {continue}
-+   f,leader:=limit.acquire(candidate,addr);if f==nil{continue}
-+   fallbackStarted=true;pending++
-+   go func(o offer){
-+    defer limit.release()
-+    small,stop:=context.WithTimeout(ctx,budget)
-+    if leader {
-+     rechecks.Add(1)
-+     ip:=o.lookup(small)
-+     if small.Err()!=nil{ip=netip.Addr{}}
-+     limit.publish(f,ip)
-+    }
-+    var a netip.Addr
-+    select{case <-f.done:a=f.addr;case <-small.Done():}
-+    expired:=small.Err()!=nil;stop()
-+    if expired || !Public(a) || a==o.primary || ctx.Err()!=nil {
-+     deliver(result{err:errors.New("no distinct eligible address")});return
-+    }
-+    if end,ok:=ctx.Deadline();ok && time.Until(end)<minimum {
-+     deliver(result{err:context.DeadlineExceeded});return
-+    }
-+    alternate.Add(1)
-+    c,e:=dial(ctx,"tcp",net.JoinHostPort(a.String(),port))
-+    deliver(result{c,e,false})
-+   }(candidate)
-+  case r:=<-reply:
++ for pending>0{
++  select{
++  case <-ctx.Done():
++   if errors.Is(ctx.Err(),context.DeadlineExceeded){phase="TIMEOUT"}else{phase="CANCEL"}
++   return nil,ctx.Err()
++  case <-timer.C:
++   end,ok:=ctx.Deadline()
++   if !ok||time.Until(end)<900*time.Millisecond||ctx.Err()!=nil||!g.take(){skipped.Add(1);continue}
++   started.Add(1);count++;pending++
++   go run(true)
++  case r:=<-answers:
 +   pending--
-+   if r.original {firstErr=r.err}
++   if !r.second{original=r.err}
 +   if r.err==nil{
-+    if ctx.Err()!=nil {r.c.Close();return nil,ctx.Err()}
-+    if !r.original{won.Add(1)}
-+    return r.c,nil
++    if ctx.Err()!=nil{r.conn.Close();phase="CANCEL";return nil,ctx.Err()}
++    if r.second{phase="SECOND";wins.Add(1)}else{phase="FIRST"}
++    return r.conn,nil
 +   }
 +  }
 + }
-+ return nil,firstErr
++ if errors.Is(original,context.DeadlineExceeded)||errors.Is(parent.Err(),context.DeadlineExceeded){phase="TIMEOUT"}
++ return nil,original
 +}
 --- /dev/null
-+++ b/internal/paxentry/entry_test.go
-@@ -0,0 +1,64 @@
++++ b/internal/paxentry/race_test.go
+@@ -0,0 +1,66 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
-+import (
-+ "context"
-+ "errors"
-+ "net"
-+ "net/netip"
-+ "sync/atomic"
-+ "testing"
-+ "time"
-+)
-+func TestPaxEntry(t *testing.T){
-+ for _,s:=range []string{"127.0.0.1","10.0.0.2","100.64.0.1","198.18.0.9","198.19.255.254","192.0.2.1","::1","0.0.0.0","224.0.0.1","169.254.1.3"}{
-+  if Public(netip.MustParseAddr(s)){t.Fatal(s)}
-+ }
-+ for _,mode:=range []string{"fast","same","private","no-alternate","wrong-host","rescue","backup-fails","cancel","limit","primary-wins"} {
++import("context";"crypto/sha256";"fmt";"net";"net/netip";"errors";"testing";"sync/atomic";"time";"strings")
++func TestPaxScope(t *testing.T){
++ old:=hostDigest;defer func(){hostDigest=old}()
++ hostDigest=fmt.Sprintf("%x",sha256.Sum256([]byte("fixture.invalid")))
++ ctx:=context.Background()
++ ip:=netip.MustParseAddr("10.1.2.3")
++ addr:="fixture.invalid:443"
++ if Attach(ctx,addr,ip,0,true)!=ctx || Attach(ctx,"other.invalid:443",ip,1,true)!=ctx || Attach(ctx,addr,netip.Addr{},0,true)!=ctx{t.Fatal("scope")}
++ z:=Attach(ctx,addr,ip,33445,true)
++ if !Selected(z,addr,netip.MustParseAddr("1.1.1.1")) || Selected(z,addr,ip)|| Selected(z,addr,netip.MustParseAddr("198.18.1.1"))||Selected(z,"other.invalid:443",netip.MustParseAddr("1.1.1.1")){t.Fatal("address filter")}
++ ResolutionError(z,addr)
++ id:=fmt.Sprintf("%x",sha256.Sum256([]byte("10.1.2.3:33445")))
++ if !strings.HasPrefix(Trace(id),"RESOLVE ")||!strings.HasPrefix(Trace(""),"UNKNOWN "){t.Fatal("trace")}
++}
++func TestPaxConnect(t *testing.T){
++ for _,mode:=range []string{"healthy","second","first","blocked","both","short","cancel","refused","burst"}{
 + t.Run(mode,func(t *testing.T){
-+  ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second);defer cancel()
-+  primary:=netip.MustParseAddr("1.1.1.1")
-+  var attempts,lookups atomic.Int32
-+  lim:=&limiter{}
-+  if mode=="limit"{lim.next=time.Now().Add(time.Hour)}
-+  stop:=errors.New("original unavailable")
-+  const host="test.invalid"
-+  const addr=host+":4321"
-+  winner,peer:=net.Pipe()
-+  defer winner.Close();defer peer.Close()
-+  dial:=func(c context.Context,n,a string)(net.Conn,error){
-+   if n!="tcp"{t.Error("changed transport")}
-+   attempts.Add(1)
-+   if a==addr{
-+    h:=host;if mode=="wrong-host"{h="other.invalid"}
-+    Offer(c,h,primary,func(ctx context.Context) netip.Addr{
-+     lookups.Add(1)
-+     switch mode{
-+     case "same":return primary
-+     case "private":return netip.MustParseAddr("198.18.0.9")
-+     case "no-alternate":return netip.Addr{}
-+     }
-+     return netip.MustParseAddr("8.8.8.8")
-+    })
-+    if mode=="fast"{return winner,nil}
-+    if mode=="cancel"{cancel();return nil,context.Canceled}
-+    select{case <-c.Done():return nil,c.Err();case <-time.After(100*time.Millisecond):}
-+    if mode=="primary-wins"{return winner,nil}
-+    return nil,stop
++ timeout:=2*time.Second
++ if mode=="short"{timeout=140*time.Millisecond}
++ ctx,cancel:=context.WithTimeout(context.Background(),timeout);defer cancel()
++ g:=&gate{}
++ if mode=="blocked"{g.next=time.Now().Add(time.Minute)}
++ if mode=="burst"{g.pending.Store(5)}
++ var n atomic.Int32
++ a,b:=net.Pipe();defer a.Close();defer b.Close()
++ id:=strings.Repeat("x",64)
++ tag:=&ticket{begin:time.Now(),id:id}
++ done:=make(chan struct{})
++ original:=errors.New("first")
++ c,e:=race(ctx,tag,func(q context.Context)(net.Conn,error){
++  i:=n.Add(1)
++  if i==1{
++   defer close(done)
++   switch mode{
++   case "healthy":return a,nil
++   case "refused":return nil,original
++   case "cancel":cancel();<-q.Done();return nil,q.Err()
++   case "second","short":<-q.Done();return nil,q.Err()
++   case "both":time.Sleep(130*time.Millisecond);return nil,original
++   default:time.Sleep(130*time.Millisecond);return a,nil
 +   }
-+   if a!="8.8.8.8:4321"{t.Error("changed endpoint or port");return nil,stop}
-+   if mode=="primary-wins"{<-c.Done();return nil,c.Err()}
-+   if mode=="backup-fails"{return nil,errors.New("alternate unavailable")}
-+   return winner,nil
 +  }
-+  c,e:=race(ctx,addr,host,"4321",dial,5*time.Millisecond,lim)
-+  switch mode{
-+  case "fast","primary-wins","rescue":if c!=winner||e!=nil{t.Fatal(e)}
-+  case "cancel":if c!=nil||!errors.Is(e,context.Canceled){t.Fatal(e)}
-+  default: if c!=nil||e!=stop{t.Fatal(e)}
-+  }
-+  if mode=="limit"||mode=="fast"||mode=="wrong-host" {if lookups.Load()!=0{t.Fatal("unnecessary DNS")}}
-+  want:=int32(1);if mode=="rescue"||mode=="backup-fails"||mode=="primary-wins"{want=2}
-+  if attempts.Load()!=want{t.Fatal(attempts.Load())}
++  if mode=="second"{return a,nil}
++  return nil,errors.New("second")
++ },30*time.Millisecond,g)
++ select{case <-done:case <-time.After(time.Second):t.Fatal("not released")}
++ expected:=int32(1);if mode=="first"||mode=="second"||mode=="both"{expected=2}
++ if n.Load()!=expected{t.Fatal("count",n.Load())}
++ switch mode{
++ case "both","refused":if e!=original{t.Fatal(e)}
++ case "cancel","short":if c!=nil||e==nil{t.Fatal("cancel ignored")}
++ default:if c!=a||e!=nil{t.Fatal("no connection",e)}
++ }
++ if mode=="second"&&!strings.HasPrefix(Trace(id),"SECOND "){t.Fatal(Trace(id))}
 + })
 + }
 +}
---- /dev/null
-+++ b/internal/paxentry/status.go
-@@ -0,0 +1,16 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package paxentry
-+
-+import (
-+ "context"
-+ "sync/atomic"
-+)
-+type statusKey struct{}
-+// The caller reads only its own test, never a previous or concurrent history entry.
-+func Track(ctx context.Context)(context.Context,*atomic.Bool){
-+ result:=new(atomic.Bool)
-+ return context.WithValue(ctx,statusKey{},result),result
-+}
-+func Record(ctx context.Context,ok bool){
-+ if result,_:=ctx.Value(statusKey{}).(*atomic.Bool);result!=nil{result.Store(ok)}
-+}
---- /dev/null
-+++ b/internal/paxentry/status_test.go
-@@ -0,0 +1,11 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+package paxentry
-+import ("context";"testing";"strings")
-+func TestPaxIsolation(t *testing.T){
-+ ctx:=context.Background()
-+ a,first:=Track(ctx);b,second:=Track(ctx)
-+ Record(a,true);Record(b,false);Record(ctx,false)
-+ if !first.Load()||second.Load(){t.Fatal("status crossed requests")}
-+ d:=strings.Repeat("f",64)
-+ if parseDigest(d+"\n")!=d||parseDigest(d[:60])!=""||parseDigest(d+"0")!=""||parseDigest(strings.Repeat("x",64))!=""{t.Fatal("invalid opt-in")}
++func TestPaxBound(t *testing.T){
++ g:=&gate{}
++ if !g.take()||g.take(){t.Fatal("rate")}
++ g.next=time.Time{};if !g.take(){t.Fatal("second slot")}
++ g.next=time.Time{};if g.take(){t.Fatal("concurrency")}
++ g.done();g.done()
 +}
