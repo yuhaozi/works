@@ -7,7 +7,7 @@ test "$(git rev-parse HEAD)" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 test -z "$(git status --porcelain)"
 git apply --check "$ROOT/core.patch"
 git apply "$ROOT/core.patch"
-gofmt -w adapter/outbound/shadowsocks.go adapter/outbound/pax*_test.go component/dialer/dialer.go hub/route/proxies.go internal/paxentry/*.go
+gofmt -w adapter/outbound/shadowsocks.go adapter/provider/healthcheck.go adapter/provider/pax_health_test.go component/dialer/dialer.go hub/route/proxies.go internal/paxentry/*.go
 go version
 go test -count=1 -timeout=90s -race -v -run '^TestPax' ./internal/paxentry
 
@@ -31,14 +31,14 @@ PYSTOCK
 
 python3 -c 'import hashlib;print(hashlib.sha256(b"fixture.invalid").hexdigest())' > "$tmp/paxentry.sha256"
 
-go test -mod=readonly -tags with_gvisor -c -o "$tmp/sstest" ./adapter/outbound
+go test -mod=readonly -tags with_gvisor -c -o "$tmp/sstest" ./adapter/provider
 mv "$tmp/paxentry.sha256" "$tmp/disabled"
-PAX_PATH_TEST=off "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
+PAX_PATH_TEST=off "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 mv "$tmp/disabled" "$tmp/paxentry.sha256"
-PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxSSPath$' -test.timeout=15s -test.v
+PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab3' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab4' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -140,7 +140,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab3 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab4 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
