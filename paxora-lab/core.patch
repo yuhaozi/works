@@ -26,10 +26,10 @@ index 9ca0bdc..b087265 100644
  		return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
  	}
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..c4deda7 100644
+index 822a00d..eac4cf9 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
-@@ -1,6 +1,7 @@
+@@ -1,9 +1,11 @@
  package provider
  
  import (
@@ -37,7 +37,95 @@ index 822a00d..c4deda7 100644
  	"context"
  	"strings"
  	"sync"
-@@ -178,10 +179,20 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
++    stdatomic "sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+@@ -37,7 +39,9 @@ type HealthCheck struct {
+ 	lazy           bool
+ 	expectedStatus utils.IntRanges[uint16]
+ 	lastTouch      atomic.TypedValue[time.Time]
+-	singleDo       *singledo.Single[struct{}]
++	singleDo       *singledo.Single[bool]
++	policy *paxentry.TaskScope
++	modeMu sync.Mutex
+ 	timeout        time.Duration
+ }
+ 
+@@ -50,7 +54,7 @@ func (hc *HealthCheck) process() {
+ 			lastTouch := hc.lastTouch.Load()
+ 			since := time.Since(lastTouch)
+ 			if !hc.lazy || since < hc.interval {
+-				hc.check()
++				hc.checkAuto()
+ 			} else {
+ 				log.Debugln("Skip once health check because we are lazy")
+ 			}
+@@ -63,6 +67,7 @@ func (hc *HealthCheck) process() {
+ 
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+ 	hc.proxies = proxies
++	hc.policy.Reset()
+ }
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+@@ -120,12 +125,21 @@ func (hc *HealthCheck) touch() {
+ 	hc.lastTouch.Store(time.Now())
+ }
+ 
+-func (hc *HealthCheck) check() {
++func (hc *HealthCheck) check() { hc.checkMode(false) }
++func (hc *HealthCheck) checkAuto() { hc.checkMode(true) }
++func (hc *HealthCheck) checkMode(periodic bool) {
++    // With backoff enabled, serialize mode selection and cached singleDo
++    // results. A forced check must not reuse a periodic batch that could
++    // have skipped nodes. Disabled mode retains the upstream coalescing.
++    backoff:=paxentry.BackoffEnabled()
++    if backoff{hc.modeMu.Lock();defer hc.modeMu.Unlock()}
++    periodic=periodic&&backoff
+ 	if len(hc.proxies) == 0 {
+ 		return
+ 	}
+ 
+-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
++	run:=func() (bool,error) {
++        var skipped stdatomic.Bool
+ 		id := utils.NewUUIDV4().String()
+ 		log.Debugln("Start New Health Checking {%s}", id)
+ 		b := new(errgroup.Group)
+@@ -133,21 +147,26 @@ func (hc *HealthCheck) check() {
+ 
+ 		// execute default health check
+ 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
+-		hc.execute(b, hc.url, id, option)
++		hc.execute(b, hc.url, id, option,periodic,&skipped)
+ 
+ 		// execute extra health check
+ 		if len(hc.extra) != 0 {
+ 			for url, option := range hc.extra {
+-				hc.execute(b, url, id, option)
++				hc.execute(b, url, id, option,periodic,&skipped)
+ 			}
+ 		}
+ 		_ = b.Wait()
+ 		log.Debugln("Finish A Health Checking {%s}", id)
+-		return struct{}{}, nil
+-	})
++		return skipped.Load(),nil
++    }
++    hadSkips,_,_:=hc.singleDo.Do(run)
++    if backoff&&!periodic&&hadSkips{
++        hc.singleDo.Reset()
++        _,_,_=hc.singleDo.Do(run)
++    }
+ }
+ 
+-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
++func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption,periodic bool,skipped *stdatomic.Bool) {
+ 	url = strings.TrimSpace(url)
+ 	if len(url) == 0 {
+ 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
+@@ -178,10 +197,27 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
@@ -46,28 +134,52 @@ index 822a00d..c4deda7 100644
 -			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 -			_, _ = p.URLTest(ctx, url, expectedStatus)
 +            var finish paxentry.Completion
-+            if p.Type()==C.Shadowsocks {
++            var delay uint16
++            var testErr,testContextErr error
++            executed:=false
++            if p.Type()==C.Shadowsocks&&paxentry.Matches(p.Addr()) {
++                if hc.policy.Track(){
++                    task,run,cooled:=hc.policy.Begin(hc.ctx,p,url,expectedStatus.String(),hc.timeout,hc.interval,periodic,p.AliveForTestUrl(url))
++                    if !run{if cooled{skipped.Store(true)};return nil}
++                    if task!=nil{defer func(){task(delay,testErr,testContextErr,executed)}()}
++                }
 +                var ok bool
-+                finish,ok=paxentry.Admit(hc.ctx,p.Addr())
++                finish,ok=paxentry.AdmitTarget(hc.ctx,hc.policy)
 +                if !ok{return nil}
 +            }
 +            ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 +            defer cancel()
-+            var delay uint16
-+            var testErr,testContextErr error
 +            if finish!=nil{defer func(){finish(delay,testErr,testContextErr)}()}
 +            log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 +            delay, testErr = p.URLTest(ctx, url, expectedStatus)
 +            testContextErr=ctx.Err()
++            executed=true
  			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
  			return nil
  		})
+@@ -190,6 +226,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 
+ func (hc *HealthCheck) close() {
+ 	hc.ctxCancel()
++	hc.policy.Reset()
+ }
+ 
+ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {
+@@ -212,6 +249,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 		interval:       time.Duration(interval) * time.Second,
+ 		lazy:           lazy,
+ 		expectedStatus: expectedStatus,
+-		singleDo:       singledo.NewSingle[struct{}](time.Second),
++		singleDo:       singledo.NewSingle[bool](time.Second),
++		policy: paxentry.NewTaskScope(),
+ 	}
+ }
 diff --git a/adapter/provider/pax_health_test.go b/adapter/provider/pax_health_test.go
 new file mode 100644
-index 0000000..7489e78
+index 0000000..94f97f8
 --- /dev/null
 +++ b/adapter/provider/pax_health_test.go
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,131 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package provider
 +import(
@@ -115,6 +227,8 @@ index 0000000..7489e78
 + if f.calls.Load()!=141||f.live.Load()!=0||f.bad.Load()!=0{t.Fatal("work lost or deadline started early")}
 + if mode=="off"{
 +  if f.peak.Load()<=4||paxentry.Stats()!="false 0 0 0 0 0"{t.Fatal("bad disabled control")}
++  var policy struct{Coalesce bool `json:"coalesce"`;Fair bool `json:"fair_queue"`;Backoff int `json:"backoff_max_ms"`}
++  if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil||policy.Coalesce||policy.Fair||policy.Backoff!=0{t.Fatal("disabled policy",paxentry.PolicyStats(),err)}
 +  return
 + }
 + limit:=4
@@ -141,6 +255,61 @@ index 0000000..7489e78
 + }else if stats.Stagger!=0||int(f.peak.Load())!=limit||stats.Peak!=limit{t.Fatal("unexpected concurrency",stats,f.peak.Load())}
 + t.Logf("provider elapsed %s, limit %d, spacing %dms",time.Since(begin),limit,stats.Stagger)
 +
++}
++
++type failingFixture struct{
++ *fixture
++ failing atomic.Bool
++}
++func(f *failingFixture)AliveForTestUrl(string)bool{return !f.failing.Load()}
++func(f *failingFixture)URLTest(ctx context.Context,url string,status utils.IntRanges[uint16])(uint16,error){
++ f.calls.Add(1)
++ if f.failing.Load(){return 0,context.DeadlineExceeded}
++ return 12,nil
++}
++func TestPaxProviderPolicy(t *testing.T){
++ if os.Getenv("PAX_PATH_TEST")!="policy"{t.Skip("only run policy fixture")}
++ // Same adapter object appears repeatedly in two distinct provider scopes.
++ // In-flight coalescing is strictly scoped, and all logical tasks must
++ // either trigger a test or be accounted for as a coalesced waiter.
++ f:=&fixture{}
++ ps:=make([]C.Proxy,30)
++ for i:=range ps{ps[i]=f}
++ a:=NewHealthCheck(ps,"https://fixture.invalid",500,60,false,nil);defer a.close()
++ b:=NewHealthCheck(ps,"https://fixture.invalid",500,60,false,nil);defer b.close()
++ var wg sync.WaitGroup
++ wg.Add(2)
++ go func(){defer wg.Done();a.check()}()
++ go func(){defer wg.Done();b.check()}()
++ wg.Wait()
++ var policy struct{
++  Merged uint64 `json:"coalesced_waiters"`
++  Fair bool `json:"fair_queue"`
++  Coalesce bool `json:"coalesce"`
++  Backoff int `json:"backoff_max_ms"`
++  Skipped uint64 `json:"backoff_skipped"`
++ }
++ if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil{t.Fatal(err)}
++ calls:=f.calls.Load()
++ if !policy.Coalesce||!policy.Fair||policy.Backoff!=4000||calls<2||calls>=60||uint64(calls)+policy.Merged!=60{t.Fatal("coalescing fixture",calls,policy)}
++ t.Logf("policy fixture: 60 logical checks, %d real URLTests, %d coalesced, distinct provider scopes retained",calls,policy.Merged)
++ // Periodic checks may skip cooldown; a forced check immediately after
++ // a skipped periodic batch must not reuse the singleDo cached result.
++ bad:=&failingFixture{fixture:&fixture{}}
++ bad.failing.Store(true)
++ h:=NewHealthCheck([]C.Proxy{bad},"https://fixture.invalid",500,1,false,nil);defer h.close()
++ h.check();h.singleDo.Reset();h.check();h.singleDo.Reset()
++ if bad.calls.Load()!=2{t.Fatal("two initial trials")}
++ h.checkAuto()
++ if bad.calls.Load()!=2{t.Fatal("periodic cooldown not applied")}
++ h.check() // deliberately no reset here
++ if bad.calls.Load()!=3{t.Fatal("forced check reused skipped batch")}
++ bad.failing.Store(false)
++ h.singleDo.Reset();h.check()
++ h.singleDo.Reset();h.checkAuto()
++ if bad.calls.Load()!=5{t.Fatal("recovery check missing")}
++ if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil||policy.Skipped!=1{t.Fatal(paxentry.PolicyStats(),err)}
++ t.Log("periodic cooldown skip, immediate manual bypass and successful recovery passed",paxentry.PolicyStats())
 +}
 diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
 index 6a05c8b..bb9b050 100644
@@ -176,7 +345,7 @@ index 6a05c8b..bb9b050 100644
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
-index e8623b5..0c7152c 100644
+index e8623b5..c5023bc 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -187,13 +356,14 @@ index e8623b5..0c7152c 100644
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,12 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
+@@ -67,6 +68,13 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
 + if r.URL.Query().Get("entry-stats")=="1" {
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
 +  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
++  w.Header().Set("X-Entry-Policy",paxentry.PolicyStats())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
 + }
 + if r.URL.Query().Get("entry-runtime")=="1"{w.Header().Set("X-Entry-Runtime",paxentry.RuntimeStats())}
@@ -352,9 +522,79 @@ index 0000000..7cd7fd0
 + publish(t,phase,start.Sub(t.begin),time.Since(start),1)
 + return c,e
 +}
+diff --git a/internal/paxentry/fair.go b/internal/paxentry/fair.go
+new file mode 100644
+index 0000000..7d0f699
+--- /dev/null
++++ b/internal/paxentry/fair.go
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "sync"
++)
++
++// Cancellable round-robin capacity gate. FIFO within each provider;
++// one provider receives one reservation per turn if competing owners wait.
++// It creates no goroutines and stores only currently queued requests.
++type fairWait struct{ready chan struct{};granted bool}
++type fairBucket struct{owner uint64;wait []*fairWait}
++type fairGate struct{
++ mu sync.Mutex
++ limit,used int
++ last uint64
++ queue []*fairBucket
++}
++func(g *fairGate)acquire(ctx context.Context,owner uint64,queued func())bool{
++ g.mu.Lock()
++ if ctx.Err()!=nil{g.mu.Unlock();return false}
++ if g.used<g.limit&&len(g.queue)==0{
++  g.used++;g.last=owner;g.mu.Unlock();return true
++ }
++ queued()
++ w:=&fairWait{ready:make(chan struct{})}
++ var b *fairBucket
++ for _,x:=range g.queue{if x.owner==owner{b=x;break}}
++ if b==nil{b=&fairBucket{owner:owner};g.queue=append(g.queue,b)}
++ b.wait=append(b.wait,w)
++ g.mu.Unlock()
++ select{
++ case <-w.ready:return true
++ case <-ctx.Done():
++  g.mu.Lock()
++  if w.granted{g.used--;g.dispatch()}else{
++   for i,x:=range g.queue{
++    if x!=b{continue}
++    for j,y:=range b.wait{if y==w{
++     copy(b.wait[j:],b.wait[j+1:]);b.wait[len(b.wait)-1]=nil;b.wait=b.wait[:len(b.wait)-1];break
++    }}
++    if len(b.wait)==0{g.remove(i)}
++    break
++   }
++  }
++  g.mu.Unlock();return false
++ }
++}
++func(g *fairGate)remove(i int)*fairBucket{
++ b:=g.queue[i];copy(g.queue[i:],g.queue[i+1:]);g.queue[len(g.queue)-1]=nil;g.queue=g.queue[:len(g.queue)-1];return b
++}
++// Must hold mu. A grant reserves capacity even before the receiver wakes.
++func(g *fairGate)dispatch(){
++ for g.used<g.limit&&len(g.queue)>0{
++  i:=0
++  if len(g.queue)>1&&g.queue[0].owner==g.last{i=1}
++  b:=g.remove(i)
++  w:=b.wait[0];b.wait[0]=nil;b.wait=b.wait[1:]
++  if len(b.wait)>0{g.queue=append(g.queue,b)}
++  g.used++;g.last=b.owner;w.granted=true;close(w.ready)
++ }
++}
++func(g *fairGate)release(){g.mu.Lock();g.used--;g.dispatch();g.mu.Unlock()}
 diff --git a/internal/paxentry/pace_test.go b/internal/paxentry/pace_test.go
 new file mode 100644
-index 0000000..0b53e6d
+index 0000000..015f478
 --- /dev/null
 +++ b/internal/paxentry/pace_test.go
 @@ -0,0 +1,154 @@
@@ -487,7 +727,7 @@ index 0000000..0b53e6d
 +}
 +
 +func TestPaxOptions(t *testing.T){
-+ for _,s:=range []string{"concurrency=0","concurrency=9","stagger-ms=-1","stagger-ms=1001","x=1","concurrency=4\nconcurrency=2",""}{
++ for _,s:=range []string{"concurrency=0","concurrency=9","stagger-ms=-1","stagger-ms=1001","coalesce=2","fair-queue=-1","backoff-max-ms=999","backoff-max-ms=300001","queue-warn-ms=9","queue-warn-ms=600001","x=1","concurrency=4\nconcurrency=2",""}{
 +  if _,ok:=parseOptions(s);ok{t.Fatal("accepted",s)}
 + }
 + o,ok:=parseOptions("# test\nconcurrency=6\nstagger-ms=25\n")
@@ -514,10 +754,10 @@ index 0000000..0b53e6d
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..912db0e
+index 0000000..8e8223f
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,244 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -538,6 +778,8 @@ index 0000000..912db0e
 +type options struct {
 + limit int
 + stagger time.Duration
++ coalesce,fair bool
++ backoff,warn time.Duration
 +}
 +func defaults() options { return options{limit:4} }
 +func parseOptions(s string)(options,bool){
@@ -555,6 +797,10 @@ index 0000000..912db0e
 +  switch key{
 +  case "concurrency":if n<1||n>8{return defaults(),false};o.limit=n
 +  case "stagger-ms":if n<0||n>1000{return defaults(),false};o.stagger=time.Duration(n)*time.Millisecond
++  case "coalesce":if n<0||n>1{return defaults(),false};o.coalesce=n==1
++  case "fair-queue":if n<0||n>1{return defaults(),false};o.fair=n==1
++  case "backoff-max-ms":if n!=0&&(n<1000||n>300000){return defaults(),false};o.backoff=time.Duration(n)*time.Millisecond
++  case "queue-warn-ms":if n!=0&&(n<10||n>600000){return defaults(),false};o.warn=time.Duration(n)*time.Millisecond
 +  default:return defaults(),false
 +  }
 + }
@@ -587,9 +833,15 @@ index 0000000..912db0e
 + lastStart time.Time // protected by gate
 + mu sync.Mutex
 + c counters
++ fair *fairGate
++ warn time.Duration
++ waitSince map[uint64]time.Time
++ longTotal uint64
 +}
 +func newPool(o options)*pool{
-+ return &pool{slots:make(chan struct{},o.limit),gate:make(chan struct{},1),stagger:o.stagger}
++ g:=&pool{slots:make(chan struct{},o.limit),gate:make(chan struct{},1),stagger:o.stagger,warn:o.warn}
++ if o.fair{g.fair=&fairGate{limit:o.limit}}
++ return g
 +}
 +var checks=newPool(settings)
 +func(g *pool)snapshot()counters{
@@ -625,24 +877,56 @@ index 0000000..912db0e
 + b,_:=json.Marshal(out)
 + return string(b)
 +}
-+func Admit(ctx context.Context,addr string)(Completion,bool){
-+ if hostDigest==""{return nil,true}
++func Matches(addr string)bool{
++ if hostDigest==""{return false}
 + h,_,e:=net.SplitHostPort(addr)
-+ if e!=nil || !eligible(h){return nil,true}
-+ return checks.enter(ctx)
++ return e==nil&&eligible(h)
++}
++func Admit(ctx context.Context,addr string)(Completion,bool){
++ if !Matches(addr){return nil,true}
++ return AdmitTarget(ctx,nil)
++}
++func AdmitTarget(ctx context.Context,scope *TaskScope)(Completion,bool){
++ return checks.enterFor(ctx,scope.ID())
++}
++func(g *pool)releaseSlot(){if g.fair!=nil{g.fair.release()}else{<-g.slots}}
++func(g *pool)queueInfo()(oldestMs int64,long int,total uint64){
++ g.mu.Lock();defer g.mu.Unlock()
++ now:=time.Now()
++ for _,at:=range g.waitSince{
++  age:=now.Sub(at)
++  if ms:=age.Milliseconds();ms>oldestMs{oldestMs=ms}
++  if g.warn>0&&age>=g.warn{long++}
++ }
++ return oldestMs,long,g.longTotal
++}
++// Called under mu; warn counts both admitted and cancelled long waits.
++func(g *pool)endWait(id uint64){
++ g.c.Waiting--
++ if at,ok:=g.waitSince[id];ok{
++  if time.Since(at)>=g.warn{g.longTotal++}
++  delete(g.waitSince,id)
++ }
 +}
 +
 +// Queue before creating URLTest's timeout. The semaphore limits eligible
 +// health checks; the optional gate spreads their starts across all providers.
 +// At most one spacing timer exists at a time; all waits observe cancellation.
-+func(g *pool)enter(ctx context.Context)(Completion,bool){
++func(g *pool)enter(ctx context.Context)(Completion,bool){return g.enterFor(ctx,0)}
++func(g *pool)enterFor(ctx context.Context,owner uint64)(Completion,bool){
 + begin:=time.Now()
++ var waitID uint64
 + queued,slot,admitted:=false,false,false
 + markWaiting:=func(){
 +  if queued{return}
 +  queued=true
 +  g.mu.Lock()
 +  g.c.Queued++
++  waitID=g.c.Queued
++  if g.warn>0{
++   if g.waitSince==nil{g.waitSince=make(map[uint64]time.Time)}
++   g.waitSince[waitID]=begin
++  }
 +  g.c.Waiting++
 +  if g.c.Waiting>g.c.PeakWaiting{g.c.PeakWaiting=g.c.Waiting}
 +  g.mu.Unlock()
@@ -650,17 +934,22 @@ index 0000000..912db0e
 + defer func(){
 +  if admitted{return}
 +  g.mu.Lock()
-+  if queued{g.c.Waiting--}
++  if queued{g.endWait(waitID)}
 +  g.c.CancelBefore++
 +  g.mu.Unlock()
-+  if slot{<-g.slots}
++  if slot{g.releaseSlot()}
 + }()
 + if ctx.Err()!=nil{return nil,false}
-+ select{
-+ case g.slots<-struct{}{}:slot=true
-+ default:
-+  markWaiting()
-+  select{case <-ctx.Done():return nil,false;case g.slots<-struct{}{}:slot=true}
++ if g.fair!=nil{
++  if !g.fair.acquire(ctx,owner,markWaiting){return nil,false}
++  slot=true
++ }else{
++  select{
++  case g.slots<-struct{}{}:slot=true
++  default:
++   markWaiting()
++   select{case <-ctx.Done():return nil,false;case g.slots<-struct{}{}:slot=true}
++  }
 + }
 + if ctx.Err()!=nil{return nil,false}
 + if g.stagger>0{
@@ -686,7 +975,7 @@ index 0000000..912db0e
 + if ctx.Err()!=nil{return nil,false}
 + g.mu.Lock()
 + if queued{
-+  g.c.Waiting--
++  g.endWait(waitID)
 +  ms:=uint64(time.Since(begin).Milliseconds())
 +  g.c.WaitTotalMs+=ms
 +  if ms>g.c.WaitMaxMs{g.c.WaitMaxMs=ms}
@@ -709,7 +998,287 @@ index 0000000..912db0e
 +   default:g.c.Failed++
 +   }
 +   g.mu.Unlock()
-+   <-g.slots
++   g.releaseSlot()
 +  })
 + },true
++}
+diff --git a/internal/paxentry/policy.go b/internal/paxentry/policy.go
+new file mode 100644
+index 0000000..97d2b43
+--- /dev/null
++++ b/internal/paxentry/policy.go
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "encoding/json"
++ "errors"
++ "reflect"
++ "sync"
++ "sync/atomic"
++ "time"
++)
++
++const historyLimit=64
++const flightLimit=64
++const historyTTL=10*time.Minute
++
++var nextScope atomic.Uint64
++var policyCounts struct{
++ merged, skipped, evicted, expired, bypassed atomic.Uint64
++}
++
++// A scope belongs to one HealthCheck and therefore one cancellation domain.
++// Never merge different proxy wrappers, different providers, or different
++// URLs/status ranges/timeouts. Identity must be a non-nil pointer.
++type TaskScope struct{
++ id uint64
++ opts options
++ mu sync.Mutex
++ generation uint64
++ flights map[taskKey]*flight
++ failures map[taskKey]failure
++}
++type taskKey struct{
++ proxy any
++ url, expected string
++ timeout time.Duration
++}
++type flight struct{done chan struct{}}
++type failure struct{
++ count int
++ until,touched time.Time
++}
++type TaskFinish func(delay uint16,testErr,contextErr error,executed bool)
++
++func NewTaskScope()*TaskScope{
++ if hostDigest==""||(!settings.coalesce&&settings.backoff==0&&!settings.fair){return nil}
++ return newTaskScope(settings)
++}
++func newTaskScope(o options)*TaskScope{return &TaskScope{id:nextScope.Add(1),opts:o}}
++func(s *TaskScope)ID()uint64{if s==nil{return 0};return s.id}
++func(s *TaskScope)Track()bool{return s!=nil&&(s.opts.coalesce||s.opts.backoff>0)}
++func BackoffEnabled()bool{return hostDigest!=""&&settings.backoff>0}
++func(s *TaskScope)Reset(){
++ if s==nil{return}
++ s.mu.Lock();defer s.mu.Unlock()
++ // In-flight holders still close their own done channel. Old completions
++ // must not repopulate state for a newly loaded or closed provider.
++ s.generation++
++ s.flights=nil
++ s.failures=nil
++}
++func(s *TaskScope)prune(now time.Time){
++ for k,v:=range s.failures{if now.Sub(v.touched)>=historyTTL{delete(s.failures,k);policyCounts.expired.Add(1)}}
++}
++func(s *TaskScope)storeFailure(k taskKey,v failure){
++ if s.failures==nil{s.failures=make(map[taskKey]failure)}
++ if _,ok:=s.failures[k];!ok&&len(s.failures)>=historyLimit{
++  var oldest taskKey;var at time.Time
++  for x,y:=range s.failures{if at.IsZero()||y.touched.Before(at){oldest,at=x,y.touched}}
++  delete(s.failures,oldest);policyCounts.evicted.Add(1)
++ }
++ s.failures[k]=v
++}
++func backoffDelay(interval,maximum time.Duration,count int)time.Duration{
++ if interval<=0||maximum<=0||count<2{return 0}
++ if interval>=maximum{return maximum}
++ d:=interval
++ for n:=1;n<count;n++{
++  if d>=maximum/2{return maximum}
++  d*=2
++ }
++ return d
++}
++
++// Begin returns a completion callback for a real leader and false for a
++// coalesced waiter or a periodic check still in cooldown. No health state
++// is invented and no extra URLTest runs in a goroutine.
++func(s *TaskScope)Begin(ctx context.Context,proxy any,url,expected string,timeout,interval time.Duration,periodic,alive bool)(TaskFinish,bool,bool){
++ if !s.Track(){return nil,true,false}
++ if ctx.Err()!=nil{return nil,false,false}
++ v:=reflect.ValueOf(proxy)
++ if !v.IsValid()||v.Kind()!=reflect.Ptr||v.IsNil(){return nil,true,false}
++ k:=taskKey{proxy,url,expected,timeout}
++ now:=time.Now()
++ s.mu.Lock()
++ generation:=s.generation
++ if s.opts.backoff>0{
++  s.prune(now)
++  // An externally restored healthy state invalidates any stale cooldown.
++  if alive{delete(s.failures,k)}
++  if f,ok:=s.failures[k];periodic&&!alive&&ok&&now.Before(f.until){
++   policyCounts.skipped.Add(1);s.mu.Unlock();return nil,false,true
++  }
++ }
++ var f *flight
++ if s.opts.coalesce{
++  if existing:=s.flights[k];existing!=nil{
++   policyCounts.merged.Add(1);s.mu.Unlock()
++   select{case <-ctx.Done():case <-existing.done:}
++   return nil,false,false
++  }
++  if len(s.flights)<flightLimit{
++   if s.flights==nil{s.flights=make(map[taskKey]*flight)}
++   f=&flight{done:make(chan struct{})};s.flights[k]=f
++  }else{policyCounts.bypassed.Add(1)}
++ }
++ s.mu.Unlock()
++ var once sync.Once
++ return func(delay uint16,testErr,ctxErr error,executed bool){
++  once.Do(func(){
++   s.mu.Lock();defer s.mu.Unlock()
++   if f!=nil{
++    if s.flights[k]==f{delete(s.flights,k)}
++    close(f.done)
++   }
++   if generation!=s.generation||!executed||s.opts.backoff==0{return}
++   if delay>0&&testErr==nil{delete(s.failures,k);return}
++   if errors.Is(testErr,context.Canceled)||errors.Is(ctxErr,context.Canceled){return}
++   now:=time.Now();s.prune(now)
++   r:=s.failures[k]
++   if r.count<16{r.count++}
++   r.touched=now
++   d:=backoffDelay(interval,s.opts.backoff,r.count)
++   r.until=now.Add(d)
++   s.storeFailure(k,r)
++  })
++ },true,false
++}
++
++// No identities, hostnames, URLs, or credentials appear in this header.
++func PolicyStats()string{
++ oldest,longWarn,total:=checks.queueInfo()
++ b,_:=json.Marshal(struct{
++  Coalesce bool `json:"coalesce"`
++  Fair bool `json:"fair_queue"`
++  BackoffMs int64 `json:"backoff_max_ms"`
++  WarnMs int64 `json:"queue_warn_ms"`
++  Merged uint64 `json:"coalesced_waiters"`
++  Skipped uint64 `json:"backoff_skipped"`
++  Evicted uint64 `json:"history_evicted"`
++  Expired uint64 `json:"history_expired"`
++  Bypassed uint64 `json:"coalesce_capacity_bypassed"`
++  OldestMs int64 `json:"oldest_wait_ms"`
++  LongWait int `json:"long_waiting"`
++  WarnTotal uint64 `json:"long_wait_completed_total"`
++ }{hostDigest!=""&&settings.coalesce,hostDigest!=""&&settings.fair,settings.backoff.Milliseconds(),settings.warn.Milliseconds(),policyCounts.merged.Load(),policyCounts.skipped.Load(),policyCounts.evicted.Load(),policyCounts.expired.Load(),policyCounts.bypassed.Load(),oldest,longWarn,total})
++ return string(b)
++}
+diff --git a/internal/paxentry/policy_test.go b/internal/paxentry/policy_test.go
+new file mode 100644
+index 0000000..744e6a9
+--- /dev/null
++++ b/internal/paxentry/policy_test.go
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "errors"
++ "testing"
++ "time"
++)
++
++type testProxy struct{n int}
++func TestPaxCoalesce(t *testing.T){
++ ctx:=context.Background()
++ scope:=newTaskScope(options{coalesce:true})
++ p:=&testProxy{1}
++ a,run,skip:=scope.Begin(ctx,p,"u","200",time.Second,time.Second,false,false)
++ if !run||skip||a==nil{t.Fatal("first admission")}
++ start:=policyCounts.merged.Load()
++ done:=make(chan bool,1)
++ go func(){_,run,skip:=scope.Begin(ctx,p,"u","200",time.Second,time.Second,false,false);done<-(!run&&!skip)}()
++ deadline:=time.Now().Add(time.Second)
++ for policyCounts.merged.Load()==start&&time.Now().Before(deadline){time.Sleep(time.Millisecond)}
++ if policyCounts.merged.Load()!=start+1{t.Fatal("not merged")}
++ // Non-identical status, timeout, object, or scope must execute independently.
++ for _,x:=range []struct{s *TaskScope;p *testProxy;status string;timeout time.Duration}{
++  {scope,p,"204",time.Second},{scope,p,"200",2*time.Second},{scope,&testProxy{2},"200",time.Second},{newTaskScope(options{coalesce:true}),p,"200",time.Second},
++ }{
++  f,run,skip:=x.s.Begin(ctx,x.p,"u",x.status,x.timeout,time.Second,false,false)
++  if !run||skip||f==nil{t.Fatal("distinct check merged")}
++  f(12,nil,nil,true)
++ }
++ a(12,nil,nil,true)
++ if !<-done{t.Fatal("follower did not share result")}
++ f,run,_:=scope.Begin(ctx,p,"u","200",time.Second,time.Second,false,false)
++ if !run||f==nil{t.Fatal("cached completed check")}
++ f(12,nil,nil,true)
++ t.Log("same-instance same-scope in-flight coalescing, distinct identity/conditions/scope verified")
++}
++func TestPaxBackoff(t *testing.T){
++ ctx:=context.Background()
++ s:=newTaskScope(options{backoff:4*time.Second})
++ p:=&testProxy{1}
++ begin:=func(auto,alive bool)(TaskFinish,bool,bool){return s.Begin(ctx,p,"u","*",time.Second,time.Second,auto,alive)}
++ for i:=0;i<2;i++{
++  f,ok,skip:=begin(false,false);if !ok||skip{t.Fatal("manual check skipped")}
++  f(0,errors.New("fail"),nil,true)
++ }
++ if _,ok,skip:=begin(true,false);ok||!skip{t.Fatal("automatic failure not cooled")}
++ f,ok,skip:=begin(false,false);if !ok||skip{t.Fatal("manual bypass")}
++ f(12,nil,nil,true)
++ f,ok,skip=begin(true,false);if !ok||skip{t.Fatal("success did not clear cooldown")}
++ f(0,context.Canceled,context.Canceled,true)
++ if len(s.failures)!=0{t.Fatal("cancellation learned as failure")}
++ // Explicit reset while a test is running must not restore old history.
++ f,_,_ = begin(false,false)
++ s.Reset();f(0,errors.New("fail"),nil,true)
++ if len(s.failures)!=0{t.Fatal("old generation retained")}
++ if got:=backoffDelay(time.Second,4*time.Second,2);got!=2*time.Second{t.Fatal(got)}
++ if got:=backoffDelay(time.Second,4*time.Second,3);got!=4*time.Second{t.Fatal(got)}
++ if got:=backoffDelay(time.Second,4*time.Second,16);got!=4*time.Second{t.Fatal(got)}
++ for i:=0;i<historyLimit+10;i++{
++  f,ok,_:=s.Begin(ctx,&testProxy{i},"u","*",time.Second,time.Second,false,false)
++  if !ok{t.Fatal("unexpected suppression")}
++  f(0,errors.New("fail"),nil,true)
++ }
++ if len(s.failures)!=historyLimit{t.Fatal("history not bounded",len(s.failures))}
++ t.Log("periodic cooldown, manual bypass, reset, success recovery and bounded history verified")
++}
++func TestPaxFairQueue(t *testing.T){
++ g:=newPool(options{limit:1,fair:true,warn:10*time.Millisecond})
++ ctx:=context.Background()
++ first,ok:=g.enterFor(ctx,1);if !ok{t.Fatal("initial")}
++ type item struct{id uint64;f Completion}
++ got:=make(chan item,4)
++ enqueue:=func(id uint64){
++  previous:=g.snapshot().Waiting
++  go func(){f,ok:=g.enterFor(ctx,id);if ok{got<-item{id,f}}}()
++  deadline:=time.Now().Add(time.Second)
++  for g.snapshot().Waiting<=previous&&time.Now().Before(deadline){time.Sleep(time.Millisecond)}
++  if g.snapshot().Waiting!=previous+1{t.Fatal("enqueue failed")}
++ }
++ enqueue(1);enqueue(1);enqueue(2);enqueue(3)
++ time.Sleep(12*time.Millisecond)
++ old,long,_:=g.queueInfo();if old<10||long<1{t.Fatal("wait alert",old,long)}
++ first(12,nil,nil)
++ for _,want:=range []uint64{2,1,3,1}{
++  select{
++  case x:=<-got:
++   if x.id!=want{t.Fatal("provider turn",x.id,want)}
++   x.f(12,nil,nil)
++  case <-time.After(time.Second):t.Fatal("reservation lost")
++  }
++ }
++ s:=g.snapshot();old,long,total:=g.queueInfo()
++ if s.Live!=0||s.Waiting!=0||s.Finished!=5||old!=0||long!=0||total<1{t.Fatal(s,old,long,total)}
++ // Cancel a queued reservation; subsequent work must still acquire.
++ held,_:=g.enterFor(ctx,1)
++ canceled,cancel:=context.WithCancel(ctx)
++ done:=make(chan bool,1)
++ go func(){_,ok:=g.enterFor(canceled,2);done<-ok}()
++ deadline:=time.Now().Add(time.Second)
++ for g.snapshot().Waiting==0&&time.Now().Before(deadline){time.Sleep(time.Millisecond)}
++ cancel()
++ if <-done{t.Fatal("cancelled waiter admitted")}
++ held(12,nil,nil)
++ next,ok:=g.enterFor(ctx,3);if !ok{t.Fatal("slot leaked")};next(12,nil,nil)
++ if g.snapshot().Waiting!=0||g.snapshot().Live!=0{t.Fatal(g.snapshot())}
++ t.Log("provider rotation 2,1,3,1; cancellation and queue warning verified")
 +}

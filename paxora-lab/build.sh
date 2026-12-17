@@ -32,7 +32,7 @@ PYSTOCK
 python3 -c 'import hashlib;print(hashlib.sha256(b"fixture.invalid").hexdigest())' > "$tmp/paxentry.sha256"
 
 go test -mod=readonly -tags with_gvisor -c -o "$tmp/sstest" ./adapter/provider
-printf 'concurrency=6\nstagger-ms=0\n' > "$tmp/paxentry.conf"
+printf 'concurrency=6\nstagger-ms=0\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=10\n' > "$tmp/paxentry.conf"
 mv "$tmp/paxentry.sha256" "$tmp/disabled"
 PAX_PATH_TEST=off "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 mv "$tmp/disabled" "$tmp/paxentry.sha256"
@@ -46,10 +46,12 @@ printf 'concurrency=4\nstagger-ms=12\n' > "$tmp/paxentry.conf"
 PAX_PATH_TEST=on PAX_EXPECT_CONFIG=custom PAX_EXPECT_STAGGER_MS=12 "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 printf 'concurrency=99\n' > "$tmp/paxentry.conf"
 PAX_PATH_TEST=on PAX_EXPECT_CONFIG=invalid "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+printf 'concurrency=4\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=10\n' > "$tmp/paxentry.conf"
+PAX_PATH_TEST=policy "$tmp/sstest" -test.run '^TestPaxProviderPolicy$' -test.timeout=15s -test.v
 rm "$tmp/paxentry.conf"
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab5' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab6' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -105,6 +107,9 @@ def run(binary, directory):
                     stats=json.loads(r.getheader("X-Entry-Stats-V2"))
                     if stats["enabled"] or stats["config"]!="disabled" or stats["started"] or stats["waiting"]:
                         raise RuntimeError("disabled v2 baseline")
+                    policy=json.loads(r.getheader("X-Entry-Policy"))
+                    if policy["coalesce"] or policy["fair_queue"] or policy["backoff_max_ms"] or policy["coalesced_waiters"]:
+                        raise RuntimeError("disabled Lab6 policy")
                 if "entry-runtime=1" in endpoint:
                     runtime=json.loads(r.getheader("X-Entry-Runtime"))
                     if runtime["goroutines"]<1 or runtime["heap_objects_bytes"]<1:
@@ -158,7 +163,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab5 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab6 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -206,7 +211,7 @@ def pipe_case(binary, root):
             raise RuntimeError(name+" listener unavailable")
         shutil.copy2(binary,root/"mihomo")
         (root/"paxentry.sha256").write_text(hashlib.sha256(b"fixture.invalid").hexdigest()+"\n")
-        (root/"paxentry.conf").write_text("concurrency=6\nstagger-ms=25\n")
+        (root/"paxentry.conf").write_text("concurrency=6\nstagger-ms=25\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=50\n")
         server=start("server",{"listeners":[{"name":"trial","type":"shadowsocks","listen":local,"port":ss,
                  "cipher":"aes-128-gcm","password":cred,"udp":False}],"rules":["MATCH,DIRECT"]},ss)
         client=start("client",{"mixed-port":mixed,"external-controller":f"{local}:{ctl}","secret":secret,
@@ -218,7 +223,10 @@ def pipe_case(binary, root):
         if r.status!=200 or r.getheader("X-Entry-Stats")!="true 0 0 0 0 0": raise RuntimeError("opt-in failed")
         stats=json.loads(r.getheader("X-Entry-Stats-V2"))
         if not stats["enabled"] or stats["limit"]!=6 or stats["stagger_ms"]!=25 or stats["config"]!="custom":
-            raise RuntimeError("Lab5 custom opt-in failed")
+            raise RuntimeError("custom pacing opt-in failed")
+        policy=json.loads(r.getheader("X-Entry-Policy"))
+        if not policy["coalesce"] or not policy["fair_queue"] or policy["backoff_max_ms"]!=4000 or policy["queue_warn_ms"]!=50:
+            raise RuntimeError("Lab6 custom policy opt-in failed")
         r.read();c.close()
         def request():
             c=hc.HTTPSConnection(local,mixed,timeout=4,context=ssl.create_default_context(cafile=cert))
