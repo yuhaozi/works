@@ -1,3 +1,5 @@
+diff --git a/adapter/outbound/shadowsocks.go b/adapter/outbound/shadowsocks.go
+index 9ca0bdc..b087265 100644
 --- a/adapter/outbound/shadowsocks.go
 +++ b/adapter/outbound/shadowsocks.go
 @@ -1,6 +1,7 @@
@@ -8,7 +10,7 @@
  	"context"
  	"fmt"
  	"net"
-@@ -220,7 +221,13 @@
+@@ -220,7 +221,13 @@ func (ss *ShadowSocks) dialContext(ctx context.Context) (c net.Conn, err error)
  
  // DialContext implements C.ProxyAdapter
  func (ss *ShadowSocks) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -23,6 +25,8 @@
  	if err != nil {
  		return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
  	}
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..c4deda7 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
 @@ -1,6 +1,7 @@
@@ -33,27 +37,43 @@
  	"context"
  	"strings"
  	"sync"
-@@ -178,7 +179,12 @@
+@@ -178,10 +179,20 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
 -			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
-+			if p.Type()==C.Shadowsocks {
-+    release,ok:=paxentry.Admit(hc.ctx,p.Addr())
-+    if !ok{return nil}
-+    if release!=nil{defer release()}
-+   }
-+   ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
- 			defer cancel()
- 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
- 			_, _ = p.URLTest(ctx, url, expectedStatus)
+-			defer cancel()
+-			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
+-			_, _ = p.URLTest(ctx, url, expectedStatus)
++            var finish paxentry.Completion
++            if p.Type()==C.Shadowsocks {
++                var ok bool
++                finish,ok=paxentry.Admit(hc.ctx,p.Addr())
++                if !ok{return nil}
++            }
++            ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
++            defer cancel()
++            var delay uint16
++            var testErr,testContextErr error
++            if finish!=nil{defer func(){finish(delay,testErr,testContextErr)}()}
++            log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
++            delay, testErr = p.URLTest(ctx, url, expectedStatus)
++            testContextErr=ctx.Err()
+ 			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+ 			return nil
+ 		})
+diff --git a/adapter/provider/pax_health_test.go b/adapter/provider/pax_health_test.go
+new file mode 100644
+index 0000000..7489e78
 --- /dev/null
 +++ b/adapter/provider/pax_health_test.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,74 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package provider
 +import(
 + "context"
++ "encoding/json"
++ "strconv"
 + "os"
 + "sync"
 + "sync/atomic"
@@ -81,6 +101,7 @@
 + mode:=os.Getenv("PAX_PATH_TEST")
 + if mode!="off"&&mode!="on"{t.Skip("only run fixture binary")}
 + f:=&fixture{}
++ begin:=time.Now()
 + var wg sync.WaitGroup
 + for i:=0;i<3;i++{
 +  ps:=make([]C.Proxy,47)
@@ -92,8 +113,37 @@
 + wg.Wait()
 + t.Log("provider fixture",mode,"checks",f.calls.Load(),"peak",f.peak.Load(),"stats",paxentry.Stats())
 + if f.calls.Load()!=141||f.live.Load()!=0||f.bad.Load()!=0{t.Fatal("work lost or deadline started early")}
-+ if mode=="on"&&f.peak.Load()!=4||mode=="off"&&f.peak.Load()<=4{t.Fatal("bad provider concurrency")}
++ if mode=="off"{
++  if f.peak.Load()<=4||paxentry.Stats()!="false 0 0 0 0 0"{t.Fatal("bad disabled control")}
++  return
++ }
++ limit:=4
++ if v:=os.Getenv("PAX_EXPECT_LIMIT");v!=""{n,err:=strconv.Atoi(v);if err!=nil{t.Fatal(err)};limit=n}
++ var stats struct{
++  Limit int `json:"limit"`
++  Peak int `json:"peak_active"`
++  Started uint64 `json:"started"`
++  Finished uint64 `json:"finished"`
++  Success uint64 `json:"success"`
++  Active int `json:"active"`
++  Waiting int `json:"waiting"`
++  Config string `json:"config"`
++  Stagger int `json:"stagger_ms"`
++ }
++ details:=paxentry.StatsV2()
++ t.Log("provider stats v2",details)
++ if err:=json.Unmarshal([]byte(details),&stats);err!=nil{t.Fatal(err)}
++ if f.peak.Load()>int32(limit)||stats.Limit!=limit||stats.Peak>limit||stats.Started!=141||stats.Finished!=141||stats.Success!=141||stats.Active!=0||stats.Waiting!=0{t.Fatal(stats)}
++ if want:=os.Getenv("PAX_EXPECT_CONFIG");want!=""&&stats.Config!=want{t.Fatal("configuration",stats.Config,want)}
++ if v:=os.Getenv("PAX_EXPECT_STAGGER_MS");v!=""{
++  ms,err:=strconv.Atoi(v);if err!=nil{t.Fatal(err)}
++  if stats.Stagger!=ms||time.Since(begin)<time.Duration(ms*140)*time.Millisecond{t.Fatal("spacing not enforced",stats,time.Since(begin))}
++ }else if stats.Stagger!=0||int(f.peak.Load())!=limit||stats.Peak!=limit{t.Fatal("unexpected concurrency",stats,f.peak.Load())}
++ t.Logf("provider elapsed %s, limit %d, spacing %dms",time.Since(begin),limit,stats.Stagger)
++
 +}
+diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
+index 6a05c8b..bb9b050 100644
 --- a/component/dialer/dialer.go
 +++ b/component/dialer/dialer.go
 @@ -1,6 +1,7 @@
@@ -104,7 +154,7 @@
  	"context"
  	"errors"
  	"fmt"
-@@ -52,10 +53,16 @@
+@@ -52,10 +53,16 @@ func DialContext(ctx context.Context, network, address string, options ...Option
  
  	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
  	if err != nil {
@@ -125,6 +175,8 @@
  
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+index e8623b5..0c7152c 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -135,20 +187,25 @@
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,10 @@
+@@ -67,6 +68,12 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
 + if r.URL.Query().Get("entry-stats")=="1" {
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
++  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
 + }
++ if r.URL.Query().Get("entry-runtime")=="1"{w.Header().Set("X-Entry-Runtime",paxentry.RuntimeStats())}
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
  }
+diff --git a/internal/paxentry/entry.go b/internal/paxentry/entry.go
+new file mode 100644
+index 0000000..7cd7fd0
 --- /dev/null
 +++ b/internal/paxentry/entry.go
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,146 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Package paxentry is compiled into Mihomo. It has no listener, timer loop or disk state.
 +package paxentry
@@ -171,27 +228,49 @@
 + "time"
 +)
 +
-+// Optional exact host digest. Absent, invalid, or non-regular files disable the feature.
-+var hostDigest=readDigest()
-+func readDigest()string{
++// Both opt-in files are read once at startup. An invalid marker disables all admission changes.
++var hostDigest, settings, configState = readSettings()
++
++func entryDir() string {
 + exe,err:=os.Executable()
 + if err!=nil{return ""}
-+ // File-bind trials keep the opt-in file on a private tmpfs beside
-+ // the staged binary. Require the running inode and root-owned directory.
 + dir:=filepath.Dir(exe)
 + const temp="/tmp/pax-entry-trial"
-+ if d,e:=os.Lstat(temp);e==nil && d.IsDir() && d.Mode().Perm()==0700 && d.Sys().(*syscall.Stat_t).Uid==0{
-+  source,e1:=os.Lstat(filepath.Join(temp,"mihomo"))
-+  running,e2:=os.Stat("/proc/self/exe")
-+  if e1==nil && e2==nil && source.Mode().IsRegular() && os.SameFile(source,running){dir=temp}
++ if d,e:=os.Lstat(temp);e==nil && d.IsDir() && d.Mode().Perm()==0700 {
++  if st,ok:=d.Sys().(*syscall.Stat_t);ok&&st.Uid==0 {
++   source,e1:=os.Lstat(filepath.Join(temp,"mihomo"))
++   running,e2:=os.Stat("/proc/self/exe")
++   if e1==nil && e2==nil && source.Mode().IsRegular() && os.SameFile(source,running){dir=temp}
++  }
 + }
-+ p:=filepath.Join(dir,"paxentry.sha256")
-+ st,err:=os.Lstat(p)
-+ if err!=nil||!st.Mode().IsRegular()||st.Size()>66||st.Size()<64{return ""}
-+ f,err:=os.Open(p);if err!=nil{return ""};defer f.Close()
-+ now,err:=f.Stat();if err!=nil||!os.SameFile(st,now){return ""}
-+ data,err:=io.ReadAll(io.LimitReader(f,67));if err!=nil||len(data)>66{return ""}
-+ return parseDigest(string(data))
++ return dir
++}
++func readRegular(path string,max int64)([]byte,error){
++ st,err:=os.Lstat(path)
++ if err!=nil{return nil,err}
++ if !st.Mode().IsRegular()||st.Size()>max{return nil,errors.New("invalid sidecar")}
++ f,err:=os.Open(path);if err!=nil{return nil,err};defer f.Close()
++ now,err:=f.Stat();if err!=nil||!now.Mode().IsRegular()||!os.SameFile(st,now){return nil,errors.New("changed sidecar")}
++ data,err:=io.ReadAll(io.LimitReader(f,max+1))
++ if err!=nil||int64(len(data))>max{return nil,errors.New("invalid sidecar data")}
++ return data,nil
++}
++func readSettings()(string,options,string){
++ dir:=entryDir()
++ if dir==""{return "",defaults(),"disabled"}
++ return loadSettings(dir)
++}
++func loadSettings(dir string)(string,options,string){
++ marker,err:=readRegular(filepath.Join(dir,"paxentry.sha256"),66)
++ if err!=nil||len(marker)<64{return "",defaults(),"disabled"}
++ digest:=parseDigest(string(marker))
++ if digest==""{return "",defaults(),"disabled"}
++ data,err:=readRegular(filepath.Join(dir,"paxentry.conf"),256)
++ if errors.Is(err,os.ErrNotExist){return digest,defaults(),"default"}
++ if err!=nil{return digest,defaults(),"invalid"}
++ opts,ok:=parseOptions(string(data))
++ if !ok{return digest,defaults(),"invalid"}
++ return digest,opts,"custom"
 +}
 +func parseDigest(s string)string{
 + s=strings.TrimSpace(s)
@@ -273,81 +352,364 @@
 + publish(t,phase,start.Sub(t.begin),time.Since(start),1)
 + return c,e
 +}
-+
-+// Only provider health tasks enter here. Queue before starting their individual
-+// timeouts so waiting for a slot does not itself record a dead node.
-+type pool struct{
-+ slots chan struct{}
-+ mu sync.Mutex
-+ started,queued,finished,peak,live int
-+}
-+var checks=pool{slots:make(chan struct{},4)}
-+func Stats()string{
-+ g:=&checks
-+ g.mu.Lock();defer g.mu.Unlock()
-+ return fmt.Sprintf("%t %d %d %d %d %d",hostDigest!="",g.started,g.queued,g.finished,g.peak,g.live)
-+}
-+func Admit(ctx context.Context,addr string)(func(),bool){
-+ if hostDigest==""{return nil,true}
-+ h,_,e:=net.SplitHostPort(addr)
-+ if e!=nil || !eligible(h){return nil,true}
-+ return checks.enter(ctx)
-+}
-+func(g *pool)enter(ctx context.Context)(func(),bool){
-+ if ctx.Err()!=nil{return nil,false}
-+ select{
-+ case g.slots<-struct{}{}:
-+ default:
-+  g.mu.Lock();g.queued++;g.mu.Unlock()
-+  select{case <-ctx.Done():return nil,false;case g.slots<-struct{}{}:}
-+ }
-+ if ctx.Err()!=nil{<-g.slots;return nil,false}
-+ g.mu.Lock();g.started++;g.live++;if g.live>g.peak{g.peak=g.live};g.mu.Unlock()
-+ return func(){
-+  g.mu.Lock();g.finished++;g.live--;g.mu.Unlock()
-+  <-g.slots
-+ },true
-+}
+diff --git a/internal/paxentry/pace_test.go b/internal/paxentry/pace_test.go
+new file mode 100644
+index 0000000..0b53e6d
 --- /dev/null
 +++ b/internal/paxentry/pace_test.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,154 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
-+import("testing";"context";"net";"net/netip";"time";"fmt";"crypto/sha256";"strings")
++
++import(
++ "context"
++ "crypto/sha256"
++ "encoding/json"
++ "errors"
++ "fmt"
++ "net"
++ "net/netip"
++ "os"
++ "path/filepath"
++ "strings"
++ "testing"
++ "time"
++)
++
 +func TestPaxAdmission(t *testing.T){
 + ctx:=context.Background()
-+ old:=hostDigest;defer func(){hostDigest=old}()
++ oldDigest,oldChecks:=hostDigest,checks
++ defer func(){hostDigest,checks=oldDigest,oldChecks}()
++ checks=newPool(defaults())
 + hostDigest=""
 + if done,ok:=Admit(ctx,"fixture.invalid:443");done!=nil||!ok{t.Fatal("unarmed")}
 + hostDigest=fmt.Sprintf("%x",sha256.Sum256([]byte("fixture.invalid")))
 + if done,ok:=Admit(ctx,"other.invalid:443");done!=nil||!ok{t.Fatal("other adapter")}
-+ var held []func()
++ var held []Completion
 + for i:=0;i<4;i++{
-+  free,ok:=Admit(ctx,"fixture.invalid:443")
++  free,ok:=Admit(ctx,"Fixture.Invalid.:443")
 +  if !ok||free==nil{t.Fatal("admission")}
 +  held=append(held,free)
 + }
 + timed,cancel:=context.WithTimeout(ctx,30*time.Millisecond);defer cancel()
 + if free,ok:=Admit(timed,"fixture.invalid:8888");free!=nil||ok{t.Fatal("cancelled waiter")}
 + if Stats()!="true 4 1 0 4 4"{t.Fatal(Stats())}
++ if checks.snapshot().CancelBefore!=1||checks.snapshot().Waiting!=0{t.Fatal(checks.snapshot())}
 + // A foreground connection must not wait for the provider pool or retry.
 + c:=Attach(ctx,"fixture.invalid:443",netip.MustParseAddr("10.0.0.1"),30303,true)
 + calls:=0
 + _,e:=Dial(c,"fixture.invalid:443",func(context.Context)(net.Conn,error){calls++;return nil,context.DeadlineExceeded})
 + if calls!=1||e!=context.DeadlineExceeded{t.Fatal("foreground changed")}
 + if !strings.HasPrefix(Trace(fmt.Sprintf("%x",sha256.Sum256([]byte("10.0.0.1:30303")))),"TIMEOUT "){t.Fatal("trace")}
-+ for _,f:=range held{f()}
++ // Each terminal result has exactly one counter; a duplicate completion is harmless.
++ held[0](12,nil,nil);held[0](12,nil,nil)
++ held[1](0,errors.New("transport error"),nil)
++ held[2](0,context.DeadlineExceeded,context.DeadlineExceeded)
++ held[3](0,context.Canceled,context.Canceled)
 + if Stats()!="true 4 1 4 4 0"{t.Fatal(Stats())}
++ s:=checks.snapshot()
++ if s.Success!=1||s.Failed!=1||s.Timeout!=1||s.CancelAfter!=1{t.Fatal(s)}
++ var decoded map[string]interface{}
++ if err:=json.Unmarshal([]byte(StatsV2()),&decoded);err!=nil||decoded["finished"]!=float64(4){t.Fatal(StatsV2(),err)}
++ if err:=json.Unmarshal([]byte(RuntimeStats()),&decoded);err!=nil||decoded["goroutines"]==nil{t.Fatal(RuntimeStats(),err)}
 +}
++
 +func TestPaxLoad(t *testing.T){
-+ g:=pool{slots:make(chan struct{},4)}
-+ done:=make(chan bool,423)
-+ for i:=0;i<423;i++{go func(){
-+  release,ok:=g.enter(context.Background())
-+  if ok{time.Sleep(time.Millisecond*3);release()}
-+  done<-ok
-+ }()}
-+ for i:=0;i<423;i++{if !<-done{t.Fatal("lost request")}}
-+ if g.peak!=4||g.finished!=423||g.live!=0||g.queued<1{t.Fatal(g.peak,g.finished,g.live)}
-+ t.Logf("completed %d tasks; peak %d; queued %d",g.finished,g.peak,g.queued)
++ for _,limit:=range []int{1,2,4,6,8}{
++  t.Run(fmt.Sprint(limit),func(t *testing.T){
++   g:=newPool(options{limit:limit})
++   done:=make(chan bool,423)
++   for i:=0;i<423;i++{go func(){
++    release,ok:=g.enter(context.Background())
++    if ok{time.Sleep(time.Millisecond*3);release(12,nil,nil)}
++    done<-ok
++   }()}
++   for i:=0;i<423;i++{if !<-done{t.Fatal("lost request")}}
++   s:=g.snapshot()
++   if s.Peak!=limit||s.Finished!=423||s.Live!=0||s.Waiting!=0||s.Queued<1||s.Success!=423{t.Fatal(s)}
++   t.Logf("limit %d: completed %d tasks; peak %d; queued %d; max waiting %d; max admitted wait %dms",limit,s.Finished,s.Peak,s.Queued,s.PeakWaiting,s.WaitMaxMs)
++  })
++ }
++}
++
++func TestPaxStagger(t *testing.T){
++ g:=newPool(options{limit:4,stagger:40*time.Millisecond})
++ ctx:=context.Background()
++ first,ok:=g.enter(ctx);if !ok{t.Fatal("first")}
++ first(12,nil,nil)
++ // Cancellation while awaiting spacing must not leak a slot or a gate.
++ timed,cancel:=context.WithCancel(ctx)
++ cancel()
++ if f,ok:=g.enter(timed);f!=nil||ok{t.Fatal("already cancelled")}
++ timed2,cancel2:=context.WithTimeout(ctx,5*time.Millisecond);defer cancel2()
++ // A deliberately fresh lastStart makes this deterministic apart from extreme scheduler stalls.
++ g.lastStart=time.Now()
++ if f,ok:=g.enter(timed2);f!=nil||ok{t.Fatal("spacing cancellation")}
++ begin:=time.Now()
++ for i:=0;i<4;i++{
++  f,ok:=g.enter(ctx);if !ok{t.Fatal("stagger admission")};f(12,nil,nil)
++ }
++ if time.Since(begin)<110*time.Millisecond{t.Fatal("start spacing bypassed")}
++ s:=g.snapshot()
++ if s.Live!=0||s.Waiting!=0||s.CancelBefore!=2||s.Finished!=5||s.Success!=5||len(g.slots)!=0||len(g.gate)!=0{t.Fatal(s)}
++}
++
++func TestPaxGateCancellation(t *testing.T){
++ g:=newPool(options{limit:2,stagger:time.Millisecond})
++ g.gate<-struct{}{}
++ ctx,cancel:=context.WithCancel(context.Background());defer cancel()
++ done:=make(chan bool,1)
++ go func(){_,ok:=g.enter(ctx);done<-ok}()
++ deadline:=time.Now().Add(time.Second)
++ for g.snapshot().Waiting==0&&time.Now().Before(deadline){time.Sleep(time.Millisecond)}
++ if g.snapshot().Waiting!=1{t.Fatal("spacing gate not observed")}
++ cancel()
++ if <-done{t.Fatal("cancelled gate waiter admitted")}
++ <-g.gate
++ s:=g.snapshot()
++ if s.CancelBefore!=1||s.Waiting!=0||len(g.slots)!=0||len(g.gate)!=0{t.Fatal(s)}
++}
++
++func TestPaxWaiting(t *testing.T){
++ g:=newPool(options{limit:1})
++ held,_:=g.enter(context.Background())
++ ctx,cancel:=context.WithCancel(context.Background());defer cancel()
++ done:=make(chan bool,1)
++ go func(){_,ok:=g.enter(ctx);done<-ok}()
++ deadline:=time.Now().Add(time.Second)
++ for g.snapshot().Waiting==0&&time.Now().Before(deadline){time.Sleep(time.Millisecond)}
++ if g.snapshot().Waiting!=1{t.Fatal("queue not observable")}
++ cancel()
++ if <-done{t.Fatal("cancelled waiting request admitted")}
++ held(0,nil,nil)
++ s:=g.snapshot()
++ if s.Waiting!=0||s.PeakWaiting!=1||s.CancelBefore!=1||s.Failed!=1||s.Live!=0{t.Fatal(s)}
++}
++
++func TestPaxOptions(t *testing.T){
++ for _,s:=range []string{"concurrency=0","concurrency=9","stagger-ms=-1","stagger-ms=1001","x=1","concurrency=4\nconcurrency=2",""}{
++  if _,ok:=parseOptions(s);ok{t.Fatal("accepted",s)}
++ }
++ o,ok:=parseOptions("# test\nconcurrency=6\nstagger-ms=25\n")
++ if !ok||o.limit!=6||o.stagger!=25*time.Millisecond{t.Fatal(o)}
++ d:=t.TempDir()
++ marker:=filepath.Join(d,"paxentry.sha256")
++ conf:=filepath.Join(d,"paxentry.conf")
++ write:=func(p,s string){t.Helper();if err:=os.WriteFile(p,[]byte(s),0600);err!=nil{t.Fatal(err)}}
++ write(conf,"concurrency=6")
++ if h,_,state:=loadSettings(d);h!=""||state!="disabled"{t.Fatal(state)}
++ digest:=fmt.Sprintf("%x",sha256.Sum256([]byte("fixture.invalid")))
++ write(marker,digest+"\n")
++ if h,o,state:=loadSettings(d);h!=digest||o.limit!=6||state!="custom"{t.Fatal(state,o)}
++ write(conf,"concurrency=99")
++ if _,o,state:=loadSettings(d);o!=defaults()||state!="invalid"{t.Fatal(state,o)}
++ write(conf,strings.Repeat("x",257))
++ if _,o,state:=loadSettings(d);o!=defaults()||state!="invalid"{t.Fatal(state,o)}
++ if err:=os.Remove(conf);err!=nil{t.Fatal(err)}
++ if _,o,state:=loadSettings(d);o!=defaults()||state!="default"{t.Fatal(state,o)}
++ if err:=os.Symlink(marker,conf);err!=nil{t.Fatal(err)}
++ if _,o,state:=loadSettings(d);o!=defaults()||state!="invalid"{t.Fatal(state,o)}
++ write(marker,"invalid")
++ if h,_,state:=loadSettings(d);h!=""||state!="disabled"{t.Fatal(state)}
++}
+diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
+new file mode 100644
+index 0000000..912db0e
+--- /dev/null
++++ b/internal/paxentry/pacing.go
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "encoding/json"
++ "errors"
++ "fmt"
++ "net"
++ "runtime/metrics"
++ "strconv"
++ "strings"
++ "sync"
++ "time"
++)
++
++// Immutable startup options. There is no dynamic controller or background sampler.
++type options struct {
++ limit int
++ stagger time.Duration
++}
++func defaults() options { return options{limit:4} }
++func parseOptions(s string)(options,bool){
++ o:=defaults()
++ seen:=map[string]bool{}
++ for _,line:=range strings.Split(s,"\n"){
++  line=strings.TrimSpace(line)
++  if line==""||strings.HasPrefix(line,"#"){continue}
++  key,value,ok:=strings.Cut(line,"=")
++  key,value=strings.TrimSpace(key),strings.TrimSpace(value)
++  if !ok||seen[key]{return defaults(),false}
++  seen[key]=true
++  n,err:=strconv.Atoi(value)
++  if err!=nil{return defaults(),false}
++  switch key{
++  case "concurrency":if n<1||n>8{return defaults(),false};o.limit=n
++  case "stagger-ms":if n<0||n>1000{return defaults(),false};o.stagger=time.Duration(n)*time.Millisecond
++  default:return defaults(),false
++  }
++ }
++ return o,len(seen)>0
++}
++
++// Completion must be called once after a matching URLTest returns. Redundant
++// calls are harmless. Delay zero is not a successful check, even with nil error.
++type Completion func(delay uint16, err error, contextErr error)
++type counters struct {
++ Started uint64 `json:"started"`
++ Queued uint64 `json:"queued_total"`
++ Finished uint64 `json:"finished"`
++ Peak int `json:"peak_active"`
++ Live int `json:"active"`
++ Waiting int `json:"waiting"`
++ PeakWaiting int `json:"peak_waiting"`
++ CancelBefore uint64 `json:"canceled_before_start"`
++ Success uint64 `json:"success"`
++ Failed uint64 `json:"failed"`
++ Timeout uint64 `json:"timeout"`
++ CancelAfter uint64 `json:"canceled_after_start"`
++ WaitTotalMs uint64 `json:"admitted_queue_ms_total"`
++ WaitMaxMs uint64 `json:"admitted_queue_ms_max"`
++}
++type pool struct{
++ slots chan struct{}
++ gate chan struct{}
++ stagger time.Duration
++ lastStart time.Time // protected by gate
++ mu sync.Mutex
++ c counters
++}
++func newPool(o options)*pool{
++ return &pool{slots:make(chan struct{},o.limit),gate:make(chan struct{},1),stagger:o.stagger}
++}
++var checks=newPool(settings)
++func(g *pool)snapshot()counters{
++ g.mu.Lock();defer g.mu.Unlock()
++ return g.c
++}
++// Stable Lab4 header, for compatibility with existing trial tools.
++func Stats()string{
++ s:=checks.snapshot()
++ return fmt.Sprintf("%t %d %d %d %d %d",hostDigest!="",s.Started,s.Queued,s.Finished,s.Peak,s.Live)
++}
++// Versioned aggregate counters: no hostnames, credentials or destinations.
++func StatsV2()string{
++ s:=struct{
++  Enabled bool `json:"enabled"`
++  Limit int `json:"limit"`
++  StaggerMs int64 `json:"stagger_ms"`
++  Config string `json:"config"`
++  counters
++ }{hostDigest!="",cap(checks.slots),checks.stagger.Milliseconds(),configState,checks.snapshot()}
++ b,_:=json.Marshal(s)
++ return string(b)
++}
++// Explicitly requested Go runtime snapshot. No periodic ReadMemStats/GC.
++func RuntimeStats()string{
++ names:=[]string{"/memory/classes/heap/objects:bytes","/memory/classes/total:bytes","/memory/classes/heap/released:bytes","/gc/cycles/total:gc-cycles","/sched/goroutines:goroutines"}
++ keys:=[]string{"heap_objects_bytes","total_runtime_bytes","heap_released_bytes","gc_cycles","goroutines"}
++ samples:=make([]metrics.Sample,len(names))
++ for i,n:=range names{samples[i].Name=n}
++ metrics.Read(samples)
++ out:=make(map[string]uint64,len(names))
++ for i,s:=range samples{if s.Value.Kind()==metrics.KindUint64{out[keys[i]]=s.Value.Uint64()}}
++ b,_:=json.Marshal(out)
++ return string(b)
++}
++func Admit(ctx context.Context,addr string)(Completion,bool){
++ if hostDigest==""{return nil,true}
++ h,_,e:=net.SplitHostPort(addr)
++ if e!=nil || !eligible(h){return nil,true}
++ return checks.enter(ctx)
++}
++
++// Queue before creating URLTest's timeout. The semaphore limits eligible
++// health checks; the optional gate spreads their starts across all providers.
++// At most one spacing timer exists at a time; all waits observe cancellation.
++func(g *pool)enter(ctx context.Context)(Completion,bool){
++ begin:=time.Now()
++ queued,slot,admitted:=false,false,false
++ markWaiting:=func(){
++  if queued{return}
++  queued=true
++  g.mu.Lock()
++  g.c.Queued++
++  g.c.Waiting++
++  if g.c.Waiting>g.c.PeakWaiting{g.c.PeakWaiting=g.c.Waiting}
++  g.mu.Unlock()
++ }
++ defer func(){
++  if admitted{return}
++  g.mu.Lock()
++  if queued{g.c.Waiting--}
++  g.c.CancelBefore++
++  g.mu.Unlock()
++  if slot{<-g.slots}
++ }()
++ if ctx.Err()!=nil{return nil,false}
++ select{
++ case g.slots<-struct{}{}:slot=true
++ default:
++  markWaiting()
++  select{case <-ctx.Done():return nil,false;case g.slots<-struct{}{}:slot=true}
++ }
++ if ctx.Err()!=nil{return nil,false}
++ if g.stagger>0{
++  select{
++  case g.gate<-struct{}{}:
++  default:
++   markWaiting()
++   select{case <-ctx.Done():return nil,false;case g.gate<-struct{}{}:}
++  }
++  defer func(){<-g.gate}()
++  if ctx.Err()!=nil{return nil,false}
++  if wait:=time.Until(g.lastStart.Add(g.stagger));wait>0{
++   markWaiting()
++   timer:=time.NewTimer(wait)
++   select{
++   case <-ctx.Done():timer.Stop();return nil,false
++   case <-timer.C:
++   }
++  }
++  if ctx.Err()!=nil{return nil,false}
++  g.lastStart=time.Now()
++ }
++ if ctx.Err()!=nil{return nil,false}
++ g.mu.Lock()
++ if queued{
++  g.c.Waiting--
++  ms:=uint64(time.Since(begin).Milliseconds())
++  g.c.WaitTotalMs+=ms
++  if ms>g.c.WaitMaxMs{g.c.WaitMaxMs=ms}
++ }
++ g.c.Started++
++ g.c.Live++
++ if g.c.Live>g.c.Peak{g.c.Peak=g.c.Live}
++ g.mu.Unlock()
++ admitted=true
++ var once sync.Once
++ return func(delay uint16,err,ctxErr error){
++  once.Do(func(){
++   g.mu.Lock()
++   g.c.Finished++
++   g.c.Live--
++   switch{
++   case err==nil&&delay>0:g.c.Success++
++   case errors.Is(err,context.DeadlineExceeded)||errors.Is(ctxErr,context.DeadlineExceeded):g.c.Timeout++
++   case errors.Is(err,context.Canceled)||errors.Is(ctxErr,context.Canceled):g.c.CancelAfter++
++   default:g.c.Failed++
++   }
++   g.mu.Unlock()
++   <-g.slots
++  })
++ },true
 +}

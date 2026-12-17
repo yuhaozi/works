@@ -1,0 +1,6 @@
+# Optional, only read if paxentry.sha256 is valid.
+# Rename to paxentry.conf beside the actual executable and restart it.
+# Allowed concurrency: 1..8; default 4.
+# Allowed start spacing: 0..1000 milliseconds; default 0.
+concurrency=4
+stagger-ms=0

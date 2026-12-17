@@ -1,9 +1,68 @@
-# Provider pacing experiment for Mihomo v1.19.35
+# Mihomo v1.19.35-entry-lab5 — provider pacing experiment
 
-GPL-3.0. Apply to a clean checkout of af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0 in an upstream directory beside build.sh. Run bash build.sh with Go 1.26 on Linux ARM64. The script verifies the release digest, runs race tests, exercises three provider instances with 141 simulated entries, then runs HTTP, TLS and encrypted peer loopback checks. The health test uses fake adapters with no Internet calls. The opt-in and control executables use identical test code.
+GPL-3.0. Independent experimental branch derived from Lab4 commit
+95fa3490824808fe8a3c91fe3b7f29c954552f4d, on upstream
+af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0. Build using bash build.sh with Go
+1.26 and native Linux ARM64. No change to DNS, rules, tunnel configuration,
+delay API or foreground retry behavior. No implementation of adaptive
+memory limits, deduplication, backoff or global traffic throttling.
 
-The optional paxentry.sha256 file beside the executable holds one SHA-256 digest of a normalized lowercase server hostname. A missing or malformed marker disables the change. A temporary bind-mount trial can instead read this marker from the private root-owned staging directory after verifying the executable inode.
+## Enable and tune
 
-The eligible Shadowsocks tasks in provider HealthCheck.execute share four slots across all provider instances for the designated hostname, including provider-wide checks triggered by failure or API. Acquire before creating the per-check timeout. Cancellation while waiting does not invoke URLTest. Long-running batches can take longer to finish, and health information may age. Manual single-node checks and group URLTest outside that code path are unaffected. This does not limit unrelated checks or LAN traffic. No fallback sockets or extra DNS requests are created. DNS responses, node selection, health criteria, rules and the controller delay API are unmodified.
+Default: disabled. A regular paxentry.sha256 beside the executable must
+contain SHA-256 of one lowercase server hostname without trailing dot,
+port, scheme or newline in the input. Same verified-inode private staging
+path as Lab4 is supported. Restart to change either file.
 
-On existing controller proxy GETs with entry-stats=1, X-Entry-Stats reports opt-in, checks admitted, queue entries, checks returned, peak and active. A queue entry can include a cancelled waiter. X-Entry-Probe with probe equal to the hex SHA-256 of the private client IPv4:port returns the latest matching foreground connection phase, pre-connect milliseconds, TCP milliseconds and attempt count. The bounded in-memory ring retains up to 128 socket digests and measurements, queryable for 20 seconds. Only ordinary private HTTP proxy connections to destination port 443 via the eligible plain Shadowsocks server with a single public IPv4 result support this association. Translation or socket reuse can affect matching. Connection success cannot establish application success. This is an experiment to reduce check contention. A persistently unreachable provider will not be repaired by pacing.
+Optional paxentry.conf (see example): concurrency=1..8, stagger-ms=0..1000.
+Defaults are 4 and 0 ms, reproducing Lab4's admission settings. Unknown
+or duplicate keys, invalid values, symlinks, oversized or unreadable
+config use defaults and report config=invalid. A missing/malformed
+marker disables pacing even if config exists. Do not overwrite a live
+binary; store executable and configuration on executable USB storage
+with appropriate ownership/permissions. Keep original for rollback.
+
+All matching Shadowsocks Provider health checks across providers share
+the selected cap. The optional global spacing gate spreads start times
+between admitted checks; it does not alter provider intervals. Cancellation
+while waiting releases all reservations; individual health-check timeout
+starts only after admission. Manual/group checks outside the Provider path
+and unrelated hosts do not enter the pool. No retries, extra DNS requests,
+timers running in the background or periodic garbage collection. Long
+batches may age health status; use a modest start gap only after baseline.
+
+## Observe
+
+Use existing local authenticated controller GET /proxies/DIRECT?entry-stats=1
+(original response body unchanged). X-Entry-Stats remains the legacy
+six-field header. X-Entry-Stats-V2 is JSON with startup enabled/config/limit/
+stagger_ms and cumulative counts. config is disabled/default/custom/invalid.
+started/finished/active/peak_active count admitted work; queued_total counts
+tasks that waited for capacity or spacing (including cancelled waiters);
+waiting/peak_waiting count waiters inside the pacing gate only, not upstream
+errgroup waiters. canceled_before_start counts canceled requests rejected
+before URLTest. success, failed, timeout and canceled_after_start partition
+finished. success means delay>0 and no error, not application success.
+admitted_queue_ms_total/max cover admitted tasks that actually queued,
+including time acquiring capacity or spacing, truncated to milliseconds.
+Counts reset when process restarts; all snapshots are process-wide.
+Headers are independently sampled.
+
+Add entry-runtime=1 to read X-Entry-Runtime on demand: Go heap objects,
+total runtime memory, heap released, GC cycles and goroutines. Go memory
+is not router RSS; use /proc for RSS/available RAM/swap/conntrack.
+Existing X-Entry-Probe trace remains unchanged. No credentials, hostnames,
+or destinations are included in the new aggregate stats. Do not expose
+the controller publicly; use existing local authentication.
+
+## Offline validation
+
+Go race fixtures exercise five concurrency limits on 423 tasks each,
+cancelled waiters, idempotent completion, outcome counters, spacing,
+queue observation, config bounds and fallback. Provider tests use 141
+simulated checks each for off/default/custom 2,6,8/spacing/invalid.
+Native ARM64 loopback tests verify version, config -t, HTTP and TLS body,
+SS encryption and pipe config plus legacy and new headers. They do NOT
+establish lower router memory, fewer WAN failures, or better throughput.
+Use official v1.19.35, Lab5 disabled, Lab5 default and Lab5 tuned with
+identical nodes/config/workload, repeat A/B/A, and abort on regression.

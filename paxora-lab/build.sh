@@ -32,13 +32,24 @@ PYSTOCK
 python3 -c 'import hashlib;print(hashlib.sha256(b"fixture.invalid").hexdigest())' > "$tmp/paxentry.sha256"
 
 go test -mod=readonly -tags with_gvisor -c -o "$tmp/sstest" ./adapter/provider
+printf 'concurrency=6\nstagger-ms=0\n' > "$tmp/paxentry.conf"
 mv "$tmp/paxentry.sha256" "$tmp/disabled"
 PAX_PATH_TEST=off "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 mv "$tmp/disabled" "$tmp/paxentry.sha256"
-PAX_PATH_TEST=on "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+rm "$tmp/paxentry.conf"
+PAX_PATH_TEST=on PAX_EXPECT_CONFIG=default "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+for limit in 2 6 8; do
+  printf 'concurrency=%s\nstagger-ms=0\n' "$limit" > "$tmp/paxentry.conf"
+  PAX_PATH_TEST=on PAX_EXPECT_LIMIT="$limit" PAX_EXPECT_CONFIG=custom "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+done
+printf 'concurrency=4\nstagger-ms=12\n' > "$tmp/paxentry.conf"
+PAX_PATH_TEST=on PAX_EXPECT_CONFIG=custom PAX_EXPECT_STAGGER_MS=12 "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+printf 'concurrency=99\n' > "$tmp/paxentry.conf"
+PAX_PATH_TEST=on PAX_EXPECT_CONFIG=invalid "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
+rm "$tmp/paxentry.conf"
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab4' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab5' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -91,6 +102,13 @@ def run(binary, directory):
                 if "entry-stats" in endpoint:
                     if r.getheader("X-Entry-Stats") != "false 0 0 0 0 0":
                         raise RuntimeError("missing disabled baseline")
+                    stats=json.loads(r.getheader("X-Entry-Stats-V2"))
+                    if stats["enabled"] or stats["config"]!="disabled" or stats["started"] or stats["waiting"]:
+                        raise RuntimeError("disabled v2 baseline")
+                if "entry-runtime=1" in endpoint:
+                    runtime=json.loads(r.getheader("X-Entry-Runtime"))
+                    if runtime["goroutines"]<1 or runtime["heap_objects_bytes"]<1:
+                        raise RuntimeError("runtime metrics")
                 return r.status, json.loads(r.read())
             finally: c.close()
         p = subprocess.Popen([binary,"-d",str(directory),"-f",str(path)],stdout=subprocess.DEVNULL)
@@ -103,7 +121,7 @@ def run(binary, directory):
                 except OSError: pass
                 time.sleep(0.1)
             else: raise RuntimeError("No version response")
-            if control("/proxies/DIRECT?entry-stats=1")[0] != 200:
+            if control("/proxies/DIRECT?entry-stats=1&entry-runtime=1")[0] != 200:
                 raise RuntimeError("stats status")
             print("anonymous counters default off verified")
             base = f"http://{local}:{origin.server_port}"
@@ -140,7 +158,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab4 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab5 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -188,6 +206,7 @@ def pipe_case(binary, root):
             raise RuntimeError(name+" listener unavailable")
         shutil.copy2(binary,root/"mihomo")
         (root/"paxentry.sha256").write_text(hashlib.sha256(b"fixture.invalid").hexdigest()+"\n")
+        (root/"paxentry.conf").write_text("concurrency=6\nstagger-ms=25\n")
         server=start("server",{"listeners":[{"name":"trial","type":"shadowsocks","listen":local,"port":ss,
                  "cipher":"aes-128-gcm","password":cred,"udp":False}],"rules":["MATCH,DIRECT"]},ss)
         client=start("client",{"mixed-port":mixed,"external-controller":f"{local}:{ctl}","secret":secret,
@@ -197,6 +216,9 @@ def pipe_case(binary, root):
         c.request("GET","/proxies/DIRECT?entry-stats=1",headers={"Authorization":"Bearer "+secret})
         r=c.getresponse()
         if r.status!=200 or r.getheader("X-Entry-Stats")!="true 0 0 0 0 0": raise RuntimeError("opt-in failed")
+        stats=json.loads(r.getheader("X-Entry-Stats-V2"))
+        if not stats["enabled"] or stats["limit"]!=6 or stats["stagger_ms"]!=25 or stats["config"]!="custom":
+            raise RuntimeError("Lab5 custom opt-in failed")
         r.read();c.close()
         def request():
             c=hc.HTTPSConnection(local,mixed,timeout=4,context=ssl.create_default_context(cafile=cert))
@@ -221,6 +243,6 @@ elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   exit 1
 fi
 gzip -n -9 mihomo
-cp "$tmp/official.txt" "$ROOT/core.patch" "$ROOT/build.sh" "$ROOT/NOTES.md" "$ROOT/upstream/LICENSE" .
-if type sha256sum >/dev/null 2>&1; then sha256sum mihomo.gz core.patch build.sh NOTES.md LICENSE official.txt > SHA256SUMS; else shasum -a 256 mihomo.gz core.patch build.sh NOTES.md LICENSE official.txt > SHA256SUMS;fi
+cp "$tmp/official.txt" "$ROOT/core.patch" "$ROOT/build.sh" "$ROOT/NOTES.md" "$ROOT/paxentry.conf.example" "$ROOT/upstream/LICENSE" .
+if type sha256sum >/dev/null 2>&1; then sha256sum mihomo.gz core.patch build.sh NOTES.md paxentry.conf.example LICENSE official.txt > SHA256SUMS; else shasum -a 256 mihomo.gz core.patch build.sh NOTES.md paxentry.conf.example LICENSE official.txt > SHA256SUMS;fi
 cat SHA256SUMS
