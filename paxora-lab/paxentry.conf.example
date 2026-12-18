@@ -1,9 +1,9 @@
-# Lab6. Active only when paxentry.sha256 matches the SS server hostname.
-# Copy to paxentry.conf beside executable; restart to apply.
-# Lab5-compatible defaults; independently enable new policies for A/B.
 concurrency=4
 stagger-ms=0
 coalesce=0
-fair-queue=0
+fair-queue=1
 backoff-max-ms=0
-queue-warn-ms=0
+queue-warn-ms=5000
+manual-gate=1
+refresh-gap-ms=0
+share-auto=0

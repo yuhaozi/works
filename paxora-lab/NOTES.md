@@ -1,10 +1,10 @@
-# Mihomo v1.19.35-entry-lab6 — provider pacing experiment
+# Mihomo v1.19.35-entry-lab7 — provider pacing experiment
 
-GPL-3.0. Independent experimental branch derived from Lab5 commit
-7602c33c772c66950c6e53e8c6f744c1f42698eb, on upstream
+GPL-3.0. Independent experimental branch derived from Lab6 commit
+8f091af26f73088cdeeca3914e7b383780912296, on upstream
 af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0. Build using bash build.sh with Go
 1.26 and native Linux ARM64. No change to DNS, rules, tunnel configuration,
-delay API or foreground retry behavior. No adaptive memory limits, forced GC, or global traffic throttling.
+or foreground retry behavior. No adaptive memory limits, forced GC, or global traffic throttling.
 Lab6 policies below are individually opt-in and disabled by default.
 
 ## Enable and tune
@@ -90,7 +90,7 @@ still mandatory, and malformed config falls back to Lab5-equivalent defaults.
   capped by this setting; no added timers or retries. First, update, forced
   Provider checks bypass cooldown, including a forced call immediately after
   a skipped periodic batch; successful or externally restored health clears
-  history. Standalone/manual node API remains unchanged. Canceled checks
+  history. Manual gating is independent of backoff. Canceled checks
   do not increase the failure streak; timeouts count as failures.
   History is per scope, max 64 entries, expires after ten minutes on access,
   and is cleared on provider refresh/close. Old generation completions cannot
@@ -110,9 +110,20 @@ No hostnames, credentials, URLs or identities are exposed. Policy snapshots
 and V2 may be sampled at slightly different times. All checks are synthetic
 or local loopback; no router memory/latency claim follows from them.
 
-Suggested sequence on AX4200: Lab5-like settings (all four new options 0),
-then fair-queue=1 and queue-warn-ms=5000, then coalesce=1 only after checking
-actual duplicate counts. Test backoff separately, keeping a manual path,
-and start with a small ceiling; compare periodic recovery and state age.
-Do not change concurrency, pacing, swap, DNS or provider list during a
-policy A/B comparison. Roll back to saved Lab5 or stock on regression.
+
+## Lab7
+All three switches default to zero. Retain the exact Lab6 marker and configuration for baseline A.
+For B append manual-gate=1 only, as in the sample. Restart after changes.
+Matched SS node and group delay calls then share the provider pool, with one manual owner.
+Waiting consumes the API deadline. Expect possible missing group entries or HTTP 504.
+No queue for regular traffic, no guarantee of bandwidth or latency. Goroutines can still queue.
+refresh-gap-ms (0..2000) spaces matching provider refresh check batches, not downloads.
+share-auto=1 allows simultaneous initial/periodic probes with identical proxy pointer,
+URL, expected status and timeout to share a successful result. No saved results.
+Incompatible with coalesce or backoff. Test separately.
+GET /proxies/DIRECT?entry-stats=1 adds X-Entry-Lab7. Sources count gated tasks,
+not clicks. Group and node counters require manual-gate. Phases are aggregate,
+overlapping microseconds for checks only. Resolve may hit cache. TLS means HTTP target TLS.
+Wait histogram includes all admissions, in integer milliseconds, final bin unbounded.
+Compare same-process deltas with a fixed node and workload. Measure actual foreground latency
+separately. Roll back with service stopped, restoring Lab6 binary AND original config.

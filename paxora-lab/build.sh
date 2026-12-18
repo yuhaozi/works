@@ -7,7 +7,7 @@ test "$(git rev-parse HEAD)" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 test -z "$(git status --porcelain)"
 git apply --check "$ROOT/core.patch"
 git apply "$ROOT/core.patch"
-gofmt -w adapter/outbound/shadowsocks.go adapter/provider/healthcheck.go adapter/provider/pax_health_test.go component/dialer/dialer.go hub/route/proxies.go internal/paxentry/*.go
+gofmt -w adapter/adapter.go adapter/provider/provider.go adapter/outboundgroup/groupbase.go hub/route/provider.go adapter/outbound/shadowsocks.go adapter/provider/healthcheck.go adapter/provider/pax_health_test.go component/dialer/dialer.go hub/route/proxies.go internal/paxentry/*.go
 go version
 go test -count=1 -timeout=90s -race -v -run '^TestPax' ./internal/paxentry
 
@@ -51,7 +51,7 @@ PAX_PATH_TEST=policy "$tmp/sstest" -test.run '^TestPaxProviderPolicy$' -test.tim
 rm "$tmp/paxentry.conf"
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab6' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab7' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -67,6 +67,7 @@ class Origin(hs.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self,*a): pass
     def do_HEAD(self):
+        if self.path=="/200": time.sleep(.10)
         self.send_response(int(self.path[1:]))
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -109,7 +110,7 @@ def run(binary, directory):
                         raise RuntimeError("disabled v2 baseline")
                     policy=json.loads(r.getheader("X-Entry-Policy"))
                     if policy["coalesce"] or policy["fair_queue"] or policy["backoff_max_ms"] or policy["coalesced_waiters"]:
-                        raise RuntimeError("disabled Lab6 policy")
+                        raise RuntimeError("disabled Lab7 policy")
                 if "entry-runtime=1" in endpoint:
                     runtime=json.loads(r.getheader("X-Entry-Runtime"))
                     if runtime["goroutines"]<1 or runtime["heap_objects_bytes"]<1:
@@ -163,7 +164,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab6 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab7 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -210,8 +211,8 @@ def pipe_case(binary, root):
                 except OSError: time.sleep(.05)
             raise RuntimeError(name+" listener unavailable")
         shutil.copy2(binary,root/"mihomo")
-        (root/"paxentry.sha256").write_text(hashlib.sha256(b"fixture.invalid").hexdigest()+"\n")
-        (root/"paxentry.conf").write_text("concurrency=6\nstagger-ms=25\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=50\n")
+        (root/"paxentry.sha256").write_text(hashlib.sha256(local.encode()).hexdigest()+"\n")
+        (root/"paxentry.conf").write_text("manual-gate=1\nconcurrency=4\nstagger-ms=25\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=50\n")
         server=start("server",{"listeners":[{"name":"trial","type":"shadowsocks","listen":local,"port":ss,
                  "cipher":"aes-128-gcm","password":cred,"udp":False}],"rules":["MATCH,DIRECT"]},ss)
         client=start("client",{"mixed-port":mixed,"external-controller":f"{local}:{ctl}","secret":secret,
@@ -222,11 +223,11 @@ def pipe_case(binary, root):
         r=c.getresponse()
         if r.status!=200 or r.getheader("X-Entry-Stats")!="true 0 0 0 0 0": raise RuntimeError("opt-in failed")
         stats=json.loads(r.getheader("X-Entry-Stats-V2"))
-        if not stats["enabled"] or stats["limit"]!=6 or stats["stagger_ms"]!=25 or stats["config"]!="custom":
+        if not stats["enabled"] or stats["limit"]!=4 or stats["stagger_ms"]!=25 or stats["config"]!="custom":
             raise RuntimeError("custom pacing opt-in failed")
         policy=json.loads(r.getheader("X-Entry-Policy"))
         if not policy["coalesce"] or not policy["fair_queue"] or policy["backoff_max_ms"]!=4000 or policy["queue_warn_ms"]!=50:
-            raise RuntimeError("Lab6 custom policy opt-in failed")
+            raise RuntimeError("Lab7 custom policy opt-in failed")
         r.read();c.close()
         def request():
             c=hc.HTTPSConnection(local,mixed,timeout=4,context=ssl.create_default_context(cafile=cert))
@@ -237,6 +238,31 @@ def pipe_case(binary, root):
                 return r.status==200 and r.read()==body
             finally: c.close()
         if not request(): raise RuntimeError("encrypted path body")
+        from concurrent.futures import ThreadPoolExecutor
+        import urllib.parse
+        origin=stack.enter_context(hs.ThreadingHTTPServer((local,0),Origin))
+        threading.Thread(target=origin.serve_forever,daemon=True).start()
+        stack.callback(origin.shutdown)
+        def api(path):
+            c=hc.HTTPConnection(local,ctl,timeout=8)
+            try:
+                c.request("GET",path,headers={"Authorization":"Bearer "+secret})
+                r=c.getresponse()
+                data=r.read()
+                if r.status!=200: raise RuntimeError((r.status,data[:100]))
+                return r
+            finally: c.close()
+        target=urllib.parse.quote(f"http://{local}:{origin.server_port}/200",safe="")
+        with ThreadPoolExecutor(12) as pool:
+            jobs=[pool.submit(api,"/proxies/fixture/delay?timeout=5000&url="+target) for _ in range(12)]
+            time.sleep(.06)
+            if not request(): raise RuntimeError("foreground body")
+            for job in jobs: job.result()
+        r=api("/proxies/DIRECT?entry-stats=1")
+        lab=json.loads(r.getheader("X-Entry-Lab7"))
+        print("Lab7 encrypted fixture",lab)
+        if not lab["manual_gate"] or lab["sources"]["node_api"]["finished"]!=12 or lab["phases"]["first_http"]["n"]<12 or json.loads(r.getheader("X-Entry-Stats-V2"))["peak_active"]>4:
+            raise RuntimeError("manual gate")
         server.terminate();server.wait(timeout=5)
         try: leaked=request()
         except (OSError,hc.HTTPException): leaked=False

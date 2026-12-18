@@ -1,3 +1,64 @@
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 422232b..57e85ce 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -1,6 +1,7 @@
+ package adapter
+ 
+ import (
++ "github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+@@ -18,6 +19,9 @@ import (
+ 	"github.com/metacubex/mihomo/log"
+ 
+ 	"github.com/metacubex/http"
++ "github.com/metacubex/http/httptrace"
++ "github.com/metacubex/tls"
++ "sync"
+ )
+ 
+ var UnifiedDelay = atomic.NewBool(false)
+@@ -207,7 +211,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 	}
+ 
+ 	start := time.Now()
+-	instance, err := p.DialContext(ctx, &addr)
++	dialStart:=paxentry.StartStage(ctx)
++ instance, err := p.DialContext(ctx, &addr)
++ paxentry.EndStage(dialStart,paxentry.ProxyDial,err)
+ 	if err != nil {
+ 		return
+ 	}
+@@ -219,7 +225,15 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 	if err != nil {
+ 		return
+ 	}
+-	req = req.WithContext(ctx)
++	if paxentry.IsCheck(ctx){
++   var mu sync.Mutex
++   var startTLS time.Time
++   ctx=httptrace.WithClientTrace(ctx,&httptrace.ClientTrace{
++    TLSHandshakeStart:func(){mu.Lock();startTLS=time.Now();mu.Unlock()},
++    TLSHandshakeDone:func(_ tls.ConnectionState,e error){mu.Lock();t:=startTLS;startTLS=time.Time{};mu.Unlock();paxentry.EndStage(t,paxentry.TLS,e)},
++   })
++ }
++ req = req.WithContext(ctx)
+ 
+ 	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
+ 	if err != nil {
+@@ -248,7 +262,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 
+ 	defer client.CloseIdleConnections()
+ 
+-	resp, err := client.Do(req)
++	firstStart:=paxentry.StartStage(ctx)
++ resp, err := client.Do(req)
++ paxentry.EndStage(firstStart,paxentry.HTTP,err)
+ 
+ 	if err != nil {
+ 		return
 diff --git a/adapter/outbound/shadowsocks.go b/adapter/outbound/shadowsocks.go
 index 9ca0bdc..b087265 100644
 --- a/adapter/outbound/shadowsocks.go
@@ -25,8 +86,42 @@ index 9ca0bdc..b087265 100644
  	if err != nil {
  		return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
  	}
+diff --git a/adapter/outboundgroup/groupbase.go b/adapter/outboundgroup/groupbase.go
+index eed45e0..50738f3 100644
+--- a/adapter/outboundgroup/groupbase.go
++++ b/adapter/outboundgroup/groupbase.go
+@@ -1,6 +1,7 @@
+ package outboundgroup
+ 
+ import (
++ "github.com/metacubex/mihomo/internal/paxentry"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -243,7 +244,11 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
+ 		proxy := proxy
+ 		wg.Add(1)
+ 		go func() {
+-			delay, err := proxy.URLTest(ctx, url, expectedStatus)
++			var delay uint16
++            var err error
++            if paxentry.ManualGate() && proxy.Type()==C.Shadowsocks && paxentry.Matches(proxy.Addr()){
++              delay,err=paxentry.Manual(ctx,paxentry.GroupAPI,func(c context.Context)(uint16,error){return proxy.URLTest(c,url,expectedStatus)})
++            }else{delay,err=proxy.URLTest(ctx,url,expectedStatus)}
+ 			if err == nil {
+ 				lock.Lock()
+ 				mp[proxy.Name()] = delay
+@@ -311,7 +316,7 @@ func (gb *GroupBase) healthCheck() {
+ 		proxyProvider := proxyProvider
+ 		go func() {
+ 			defer wg.Done()
+-			proxyProvider.HealthCheck()
++			if recovery,ok:=proxyProvider.(interface{PaxRecovery()});ok{recovery.PaxRecovery()}else{proxyProvider.HealthCheck()}
+ 		}()
+ 	}
+ 
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..eac4cf9 100644
+index 822a00d..cd545f3 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
 @@ -1,9 +1,11 @@
@@ -41,7 +136,14 @@ index 822a00d..eac4cf9 100644
  	"time"
  
  	"github.com/metacubex/mihomo/common/atomic"
-@@ -37,7 +39,9 @@ type HealthCheck struct {
+@@ -32,25 +34,28 @@ type HealthCheck struct {
+ 	url            string
+ 	extra          map[string]*extraOption
+ 	mu             sync.Mutex
+-	proxies        []C.Proxy
++	proxyMu sync.RWMutex
++ proxies        []C.Proxy
+ 	interval       time.Duration
  	lazy           bool
  	expectedStatus utils.IntRanges[uint16]
  	lastTouch      atomic.TypedValue[time.Time]
@@ -52,7 +154,13 @@ index 822a00d..eac4cf9 100644
  	timeout        time.Duration
  }
  
-@@ -50,7 +54,7 @@ func (hc *HealthCheck) process() {
+ func (hc *HealthCheck) process() {
+ 	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
++	go hc.checkSource(paxentry.Initial)
+ 	for {
+ 		select {
+ 		case <-ticker.C:
  			lastTouch := hc.lastTouch.Load()
  			since := time.Since(lastTouch)
  			if !hc.lazy || since < hc.interval {
@@ -61,29 +169,35 @@ index 822a00d..eac4cf9 100644
  			} else {
  				log.Debugln("Skip once health check because we are lazy")
  			}
-@@ -63,6 +67,7 @@ func (hc *HealthCheck) process() {
+@@ -62,7 +67,9 @@ func (hc *HealthCheck) process() {
+ }
  
  func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
- 	hc.proxies = proxies
+-	hc.proxies = proxies
++	hc.proxyMu.Lock();defer hc.proxyMu.Unlock()
++ hc.proxies = proxies
 +	hc.policy.Reset()
  }
  
  func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
-@@ -120,12 +125,21 @@ func (hc *HealthCheck) touch() {
+@@ -120,12 +127,23 @@ func (hc *HealthCheck) touch() {
  	hc.lastTouch.Store(time.Now())
  }
  
 -func (hc *HealthCheck) check() {
-+func (hc *HealthCheck) check() { hc.checkMode(false) }
-+func (hc *HealthCheck) checkAuto() { hc.checkMode(true) }
-+func (hc *HealthCheck) checkMode(periodic bool) {
+-	if len(hc.proxies) == 0 {
++func (hc *HealthCheck) check() { hc.checkSource(paxentry.Other) }
++func (hc *HealthCheck) checkAuto() { hc.checkSource(paxentry.Periodic) }
++func (hc *HealthCheck) checkSource(src paxentry.Source) {
++    periodic:=src==paxentry.Periodic
 +    // With backoff enabled, serialize mode selection and cached singleDo
 +    // results. A forced check must not reuse a periodic batch that could
 +    // have skipped nodes. Disabled mode retains the upstream coalescing.
 +    backoff:=paxentry.BackoffEnabled()
 +    if backoff{hc.modeMu.Lock();defer hc.modeMu.Unlock()}
 +    periodic=periodic&&backoff
- 	if len(hc.proxies) == 0 {
++	hc.proxyMu.RLock();ps:=hc.proxies;hc.proxyMu.RUnlock()
++ if len(ps) == 0 {
  		return
  	}
  
@@ -93,18 +207,18 @@ index 822a00d..eac4cf9 100644
  		id := utils.NewUUIDV4().String()
  		log.Debugln("Start New Health Checking {%s}", id)
  		b := new(errgroup.Group)
-@@ -133,21 +147,26 @@ func (hc *HealthCheck) check() {
+@@ -133,21 +151,26 @@ func (hc *HealthCheck) check() {
  
  		// execute default health check
  		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
 -		hc.execute(b, hc.url, id, option)
-+		hc.execute(b, hc.url, id, option,periodic,&skipped)
++		hc.execute(ps,b, hc.url, id, option,periodic,&skipped,src)
  
  		// execute extra health check
  		if len(hc.extra) != 0 {
  			for url, option := range hc.extra {
 -				hc.execute(b, url, id, option)
-+				hc.execute(b, url, id, option,periodic,&skipped)
++				hc.execute(ps,b, url, id, option,periodic,&skipped,src)
  			}
  		}
  		_ = b.Wait()
@@ -121,11 +235,20 @@ index 822a00d..eac4cf9 100644
  }
  
 -func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
-+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption,periodic bool,skipped *stdatomic.Bool) {
++func (hc *HealthCheck) execute(ps []C.Proxy,b *errgroup.Group, url, uid string, option *extraOption,periodic bool,skipped *stdatomic.Bool,src paxentry.Source) {
  	url = strings.TrimSpace(url)
  	if len(url) == 0 {
  		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
-@@ -178,10 +197,27 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -168,7 +191,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 		}
+ 	}
+ 
+-	for _, proxy := range hc.proxies {
++	for _, proxy := range ps {
+ 		// skip proxies that do not require health check
+ 		if filterReg != nil {
+ 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+@@ -178,10 +201,32 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
@@ -138,18 +261,23 @@ index 822a00d..eac4cf9 100644
 +            var testErr,testContextErr error
 +            executed:=false
 +            if p.Type()==C.Shadowsocks&&paxentry.Matches(p.Addr()) {
++                if paxentry.ShareAuto() && (src==paxentry.Initial||src==paxentry.Periodic){
++                    end,run:=paxentry.BeginAuto(hc.ctx,p,url,expectedStatus.String(),hc.timeout)
++                    if !run{return nil}
++                    if end!=nil{defer func(){end(executed&&delay>0&&testErr==nil&&testContextErr==nil&&p.AliveForTestUrl(url))}()}
++                }
 +                if hc.policy.Track(){
 +                    task,run,cooled:=hc.policy.Begin(hc.ctx,p,url,expectedStatus.String(),hc.timeout,hc.interval,periodic,p.AliveForTestUrl(url))
 +                    if !run{if cooled{skipped.Store(true)};return nil}
 +                    if task!=nil{defer func(){task(delay,testErr,testContextErr,executed)}()}
 +                }
 +                var ok bool
-+                finish,ok=paxentry.AdmitTarget(hc.ctx,hc.policy)
++                finish,ok=paxentry.AdmitFrom(hc.ctx,hc.policy,src)
 +                if !ok{return nil}
 +            }
 +            ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 +            defer cancel()
-+            if finish!=nil{defer func(){finish(delay,testErr,testContextErr)}()}
++            if finish!=nil{ctx=paxentry.WithCheck(ctx);defer func(){finish(delay,testErr,testContextErr)}()}
 +            log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 +            delay, testErr = p.URLTest(ctx, url, expectedStatus)
 +            testContextErr=ctx.Err()
@@ -157,7 +285,7 @@ index 822a00d..eac4cf9 100644
  			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
  			return nil
  		})
-@@ -190,6 +226,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -190,6 +235,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  func (hc *HealthCheck) close() {
  	hc.ctxCancel()
@@ -165,7 +293,7 @@ index 822a00d..eac4cf9 100644
  }
  
  func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {
-@@ -212,6 +249,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+@@ -212,6 +258,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
  		interval:       time.Duration(interval) * time.Second,
  		lazy:           lazy,
  		expectedStatus: expectedStatus,
@@ -311,8 +439,46 @@ index 0000000..94f97f8
 + if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil||policy.Skipped!=1{t.Fatal(paxentry.PolicyStats(),err)}
 + t.Log("periodic cooldown skip, immediate manual bypass and successful recovery passed",paxentry.PolicyStats())
 +}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index fa7d56b..39d9696 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -1,6 +1,7 @@
+ package provider
+ 
+ import (
++ "github.com/metacubex/mihomo/internal/paxentry"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -68,6 +69,8 @@ func (bp *baseProvider) Initial() error {
+ 	return nil
+ }
+ 
++func(bp *baseProvider) PaxRecovery(){bp.healthCheck.checkSource(paxentry.Recovery)}
++func(bp *baseProvider) PaxManual(){bp.healthCheck.checkSource(paxentry.ProviderAPI)}
+ func (bp *baseProvider) HealthCheck() {
+ 	bp.healthCheck.check()
+ }
+@@ -107,7 +110,15 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+ 	bp.version += 1
+ 	bp.healthCheck.setProxies(proxies)
+ 	if bp.healthCheck.auto() {
+-		go bp.healthCheck.check()
++		go func(h *HealthCheck, ps []C.Proxy, version uint32){
++   for _,p:=range ps{
++    if p.Type()==C.Shadowsocks && paxentry.Matches(p.Addr()){
++     if !paxentry.WaitRefresh(h.ctx){return}
++     break
++    }
++   }
++   if bp.Version()==version{h.checkSource(paxentry.Refresh)}
++  }(bp.healthCheck,proxies,bp.version)
+ 	}
+ }
+ 
 diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
-index 6a05c8b..bb9b050 100644
+index 6a05c8b..393872e 100644
 --- a/component/dialer/dialer.go
 +++ b/component/dialer/dialer.go
 @@ -1,6 +1,7 @@
@@ -323,9 +489,14 @@ index 6a05c8b..bb9b050 100644
  	"context"
  	"errors"
  	"fmt"
-@@ -52,10 +53,16 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+@@ -50,12 +51,20 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+ 		network = fmt.Sprintf("%s%d", network, opt.network)
+ 	}
  
- 	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
+-	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
++	lookupStart:=paxentry.StartStage(ctx)
++ ips, port, err := parseAddr(ctx, network, address, opt.resolver)
++ paxentry.EndStage(lookupStart,paxentry.Resolve,err)
  	if err != nil {
 -		return nil, err
 -	}
@@ -344,8 +515,31 @@ index 6a05c8b..bb9b050 100644
  
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
+@@ -137,7 +146,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
+ 	return lc, address, nil
+ }
+ 
+-func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
++func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (tcpConn net.Conn, tcpErr error) {
++ if strings.HasPrefix(network,"tcp")&&paxentry.IsCheck(ctx){start:=time.Now();defer func(){paxentry.EndStage(start,paxentry.TCP,tcpErr)}()}
+ 	var address string
+ 	destination, port = resolver.LookupIP4P(destination, port)
+ 	address = net.JoinHostPort(destination.String(), port)
+diff --git a/hub/route/provider.go b/hub/route/provider.go
+index c060cc8..35ea32d 100644
+--- a/hub/route/provider.go
++++ b/hub/route/provider.go
+@@ -61,7 +61,7 @@ func updateProvider(w http.ResponseWriter, r *http.Request) {
+ 
+ func healthCheckProvider(w http.ResponseWriter, r *http.Request) {
+ 	provider := r.Context().Value(CtxKeyProvider).(P.ProxyProvider)
+-	provider.HealthCheck()
++	if manual,ok:=provider.(interface{PaxManual()});ok{manual.PaxManual()}else{provider.HealthCheck()}
+ 	render.NoContent(w, r)
+ }
+ 
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
-index e8623b5..c5023bc 100644
+index e8623b5..0122477 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -356,13 +550,14 @@ index e8623b5..c5023bc 100644
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,13 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
+@@ -67,6 +68,14 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
 + if r.URL.Query().Get("entry-stats")=="1" {
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
 +  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
++  w.Header().Set("X-Entry-Lab7",paxentry.Stats7())
 +  w.Header().Set("X-Entry-Policy",paxentry.PolicyStats())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
 + }
@@ -370,6 +565,25 @@ index e8623b5..c5023bc 100644
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
  }
+@@ -122,10 +131,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+ 
+ 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
+ 
+-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
++	gate:=paxentry.ManualGate() && proxy.Type()==C.Shadowsocks && paxentry.Matches(proxy.Addr())
++    base:=context.Background()
++    if gate{base=r.Context()}
++    ctx, cancel := context.WithTimeout(base, time.Millisecond*time.Duration(timeout))
+ 	defer cancel()
+ 
+-	delay, err := proxy.URLTest(ctx, url, expectedStatus)
++	var delay uint16
++    if gate{delay,err=paxentry.Manual(ctx,paxentry.NodeAPI,func(c context.Context)(uint16,error){return proxy.URLTest(c,url,expectedStatus)})}else{
++      delay,err=proxy.URLTest(ctx,url,expectedStatus)
++    }
+ 	if ctx.Err() != nil {
+ 		render.Status(r, http.StatusGatewayTimeout)
+ 		render.JSON(w, r, ErrRequestTimeout)
 diff --git a/internal/paxentry/entry.go b/internal/paxentry/entry.go
 new file mode 100644
 index 0000000..7cd7fd0
@@ -592,6 +806,217 @@ index 0000000..7d0f699
 + }
 +}
 +func(g *fairGate)release(){g.mu.Lock();g.used--;g.dispatch();g.mu.Unlock()}
+diff --git a/internal/paxentry/lab7.go b/internal/paxentry/lab7.go
+new file mode 100644
+index 0000000..dea66e9
+--- /dev/null
++++ b/internal/paxentry/lab7.go
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "encoding/json"
++ "errors"
++ "reflect"
++ "sync"
++ "time"
++)
++
++type Source uint8
++const (
++ Other Source=iota
++ Initial
++ Periodic
++ Refresh
++ ProviderAPI
++ Recovery
++ NodeAPI
++ GroupAPI
++ sourceCount
++)
++var names=[sourceCount]string{"other","initial","periodic","refresh","provider_api","recovery","node_api","group_api"}
++type sourceTotals struct {
++ Requests uint64 `json:"requests"`
++ Started uint64 `json:"started"`
++ Finished uint64 `json:"finished"`
++ Before uint64 `json:"before_start"`
++ Timeout uint64 `json:"timeouts"`
++ Failed uint64 `json:"failed"`
++ Canceled uint64 `json:"canceled"`
++}
++type stageTotals struct {
++ N uint64 `json:"n"`
++ US uint64 `json:"us"`
++ Errors uint64 `json:"errors"`
++ Max uint64 `json:"max_us"`
++}
++type Stage uint8
++const ( Resolve Stage=iota; TCP; ProxyDial; TLS; HTTP; stageCount )
++var stageNames=[stageCount]string{"resolve","tcp","proxy_dial","tls","first_http"}
++type ledger struct{
++ sync.Mutex
++ Sources [sourceCount]sourceTotals
++ Phases [stageCount]stageTotals
++ Cross uint64
++ Wait [12]uint64
++}
++var stats7 ledger
++var limits=[12]int64{0,10,50,100,250,500,1000,2000,5000,10000,30000,-1}
++func (l *ledger) recordWait(ms int64){
++ for i,max:=range limits{if max<0||ms<=max{l.Wait[i]++;return}}
++}
++func Stats7()string{
++ stats7.Lock()
++ sources,phases,wait,cross:=stats7.Sources,stats7.Phases,stats7.Wait,stats7.Cross
++ stats7.Unlock()
++ src:=map[string]sourceTotals{}
++ stages:=map[string]stageTotals{}
++ for i,v:=range sources{src[names[i]]=v}
++ for i,v:=range phases{stages[stageNames[i]]=v}
++ b,_:=json.Marshal(map[string]any{"manual_gate":ManualGate(),"share_auto":settings.shareAuto,
++ "refresh_gap_ms":settings.refreshGap.Milliseconds(),"sources":src,"phases":stages,
++ "wait_upper_ms":limits,"wait_hist":wait,"shared_auto":cross})
++ return string(b)
++}
++type checkKey struct{}
++func WithCheck(ctx context.Context)context.Context{return context.WithValue(ctx,checkKey{},true)}
++func IsCheck(ctx context.Context)bool{return ctx.Value(checkKey{})==true}
++func StartStage(ctx context.Context)time.Time{if IsCheck(ctx){return time.Now()};return time.Time{}}
++func EndStage(t time.Time,s Stage,err error){
++ if t.IsZero(){return}
++ us:=uint64(time.Since(t).Microseconds())
++ stats7.Lock();defer stats7.Unlock()
++ v:=&stats7.Phases[s];v.N++;v.US+=us
++ if us>v.Max{v.Max=us};if err!=nil{v.Errors++}
++}
++func ManualGate()bool{return hostDigest!=""&&settings.manual}
++func runGate(pool *pool,ctx context.Context,owner uint64,src Source)(Completion,bool){
++ start:=time.Now()
++ stats7.Lock();stats7.Sources[src].Requests++;stats7.Unlock()
++ done,ok:=pool.enterFor(ctx,owner)
++ stats7.Lock()
++ if !ok{stats7.Sources[src].Before++;stats7.Unlock();return nil,false}
++ stats7.Sources[src].Started++;stats7.recordWait(time.Since(start).Milliseconds());stats7.Unlock()
++ var once sync.Once
++ return func(delay uint16,err,ctxErr error){once.Do(func(){
++  stats7.Lock();v:=&stats7.Sources[src];v.Finished++
++  switch{
++  case err==nil&&delay>0:
++  case errors.Is(err,context.DeadlineExceeded)||errors.Is(ctxErr,context.DeadlineExceeded):v.Timeout++
++  case errors.Is(err,context.Canceled)||errors.Is(ctxErr,context.Canceled):v.Canceled++
++  default:v.Failed++
++  }
++  stats7.Unlock()
++  done(delay,err,ctxErr)
++ })},true
++}
++func AdmitFrom(ctx context.Context,scope *TaskScope,src Source)(Completion,bool){
++ return runGate(checks,ctx,scope.ID(),src)
++}
++// Existing caller's deadline includes manual queueing. Expiry in the queue
++// must not invoke URLTest, which would mark a proxy unhealthy.
++func Manual(ctx context.Context,src Source,fn func(context.Context)(uint16,error))(uint16,error){
++ done,ok:=AdmitFrom(ctx,nil,src)
++ if !ok{return 0,ctx.Err()}
++ var t uint16
++ var e error
++ defer func(){done(t,e,ctx.Err())}()
++ t,e=fn(WithCheck(ctx));return t,e
++}
++// Stagger only provider refresh *checks*, never the subscription download.
++// One gate, no permanent goroutine or reservation left on cancellation.
++type refreshGate struct{token chan struct{};last time.Time}
++var refreshes=refreshGate{token:make(chan struct{},1)}
++func(g *refreshGate)wait(ctx context.Context,gap time.Duration)bool{
++ if gap<=0{return ctx.Err()==nil}
++ select{case g.token<-struct{}{}:case <-ctx.Done():return false}
++ defer func(){<-g.token}()
++ if d:=time.Until(g.last.Add(gap));d>0{
++  timer:=time.NewTimer(d);defer timer.Stop()
++  select{case <-timer.C:case <-ctx.Done():return false}
++ }
++ if ctx.Err()!=nil{return false}
++ g.last=time.Now();return true
++}
++func WaitRefresh(ctx context.Context)bool{return refreshes.wait(ctx,settings.refreshGap)}
++// Share only overlapping, identical automatic URLTests on the same concrete
++// proxy object. No completed cache. Failed/canceled leaders never suppress
++// a follower's own check. Sharing is off when per-scope backoff is on.
++type sharedFlight struct{done chan struct{};success bool}
++type autoFlights struct{sync.Mutex;active map[taskKey]*sharedFlight}
++var shared=autoFlights{active:make(map[taskKey]*sharedFlight)}
++func(a *autoFlights)begin(ctx context.Context,k taskKey)(func(bool),bool){
++ v:=reflect.ValueOf(k.proxy)
++ if !v.IsValid()||v.Kind()!=reflect.Ptr||v.IsNil(){return nil,true}
++ a.Lock()
++ if f:=a.active[k];f!=nil{
++  a.Unlock()
++  select{case <-ctx.Done():return nil,false;case <-f.done:}
++  if f.success{stats7.Lock();stats7.Cross++;stats7.Unlock();return nil,false}
++  return nil,ctx.Err()==nil
++ }
++ if len(a.active)>=64{a.Unlock();return nil,true}
++ f:=&sharedFlight{done:make(chan struct{})};a.active[k]=f;a.Unlock()
++ return func(ok bool){a.Lock();defer a.Unlock();if a.active[k]==f{delete(a.active,k);f.success=ok;close(f.done)}},true
++}
++func ShareAuto()bool{return hostDigest!=""&&settings.shareAuto}
++func BeginAuto(ctx context.Context,p any,url,status string,timeout time.Duration)(func(bool),bool){
++ return shared.begin(ctx,taskKey{p,url,status,timeout})
++}
+diff --git a/internal/paxentry/lab7_test.go b/internal/paxentry/lab7_test.go
+new file mode 100644
+index 0000000..e0d56af
+--- /dev/null
++++ b/internal/paxentry/lab7_test.go
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import("context";"testing";"time";"sync";"encoding/json")
++func TestPaxMixedLab7(t *testing.T){
++ g:=newPool(options{limit:4,fair:true})
++ var wg sync.WaitGroup
++ for i:=0;i<423;i++{
++  wg.Add(1)
++  go func(i int){
++   defer wg.Done()
++   done,ok:=runGate(g,context.Background(),uint64(i%3),[]Source{NodeAPI,Periodic,GroupAPI}[i%3])
++   if !ok{t.Error("admission");return}
++   time.Sleep(time.Millisecond)
++   done(12,nil,nil);done(12,nil,nil)
++  }(i)
++ }
++ wg.Wait()
++ s:=g.snapshot();t.Logf("mixed %+v",s)
++ if s.Peak>4||s.Finished!=423||s.Live!=0{t.Fatal(s)}
++ ctx,cancel:=context.WithCancel(context.Background());cancel()
++ if _,ok:=runGate(g,ctx,0,NodeAPI);ok{t.Fatal("canceled")}
++ if !json.Valid([]byte(Stats7())){t.Fatal("header")}
++}
++type observedContext struct{context.Context;seen chan struct{}}
++func(c observedContext)Done()<-chan struct{}{close(c.seen);return c.Context.Done()}
++func TestPaxShareLab7(t *testing.T){
++ for _,success:=range []bool{true,false}{
++  a:=autoFlights{active:make(map[taskKey]*sharedFlight)}
++  k:=taskKey{new(int),"u","200",time.Second}
++  ctx:=observedContext{context.Background(),make(chan struct{})}
++  end,_:=a.begin(ctx,k)
++  result:=make(chan bool,1)
++  go func(){_,run:=a.begin(ctx,k);result<-run}()
++  <-ctx.seen
++  other,run:=a.begin(context.Background(),taskKey{k.proxy,"v","200",time.Second})
++  if !run||other==nil{t.Fatal("different URL")};other(true)
++  end(success)
++  if <-result==success{t.Fatal("retry policy")}
++ }
++ o,ok:=parseOptions("manual-gate=1\nshare-auto=1\nrefresh-gap-ms=250")
++ if !ok||!o.manual||!o.shareAuto||o.refreshGap!=250*time.Millisecond{t.Fatal(o)}
++ if _,ok:=parseOptions("share-auto=1\ncoalesce=1");ok{t.Fatal("conflict")}
++ g:=refreshGate{token:make(chan struct{},1)}
++ ctx,cancel:=context.WithCancel(context.Background());cancel()
++ if g.wait(ctx,time.Second)||!g.wait(context.Background(),time.Second){t.Fatal("refresh cancellation")}
++}
 diff --git a/internal/paxentry/pace_test.go b/internal/paxentry/pace_test.go
 new file mode 100644
 index 0000000..015f478
@@ -754,10 +1179,10 @@ index 0000000..015f478
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..8e8223f
+index 0000000..461720f
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,249 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -778,7 +1203,8 @@ index 0000000..8e8223f
 +type options struct {
 + limit int
 + stagger time.Duration
-+ coalesce,fair bool
++ coalesce,fair,manual,shareAuto bool
++ refreshGap time.Duration
 + backoff,warn time.Duration
 +}
 +func defaults() options { return options{limit:4} }
@@ -795,6 +1221,9 @@ index 0000000..8e8223f
 +  n,err:=strconv.Atoi(value)
 +  if err!=nil{return defaults(),false}
 +  switch key{
++  case "manual-gate":if n<0||n>1{return defaults(),false};o.manual=n==1
++  case "share-auto":if n<0||n>1{return defaults(),false};o.shareAuto=n==1
++  case "refresh-gap-ms":if n<0||n>2000{return defaults(),false};o.refreshGap=time.Duration(n)*time.Millisecond
 +  case "concurrency":if n<1||n>8{return defaults(),false};o.limit=n
 +  case "stagger-ms":if n<0||n>1000{return defaults(),false};o.stagger=time.Duration(n)*time.Millisecond
 +  case "coalesce":if n<0||n>1{return defaults(),false};o.coalesce=n==1
@@ -804,6 +1233,7 @@ index 0000000..8e8223f
 +  default:return defaults(),false
 +  }
 + }
++ if o.shareAuto&&(o.backoff>0||o.coalesce){return defaults(),false}
 + return o,len(seen)>0
 +}
 +
