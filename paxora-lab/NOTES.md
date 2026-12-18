@@ -1,7 +1,7 @@
-# Mihomo v1.19.35-entry-lab7 — provider pacing experiment
+# Mihomo v1.19.35-entry-lab8 — provider pacing experiment
 
-GPL-3.0. Independent experimental branch derived from Lab6 commit
-8f091af26f73088cdeeca3914e7b383780912296, on upstream
+GPL-3.0. Independent experimental branch derived from Lab7 commit
+d0d2f51d3ae451535eba8cf28bb93c280e32a69d, on upstream
 af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0. Build using bash build.sh with Go
 1.26 and native Linux ARM64. No change to DNS, rules, tunnel configuration,
 or foreground retry behavior. No adaptive memory limits, forced GC, or global traffic throttling.
@@ -113,7 +113,7 @@ or local loopback; no router memory/latency claim follows from them.
 
 ## Lab7
 All three switches default to zero. Retain the exact Lab6 marker and configuration for baseline A.
-For B append manual-gate=1 only, as in the sample. Restart after changes.
+Manual gating remains opt-in. Restart after changes.
 Matched SS node and group delay calls then share the provider pool, with one manual owner.
 Waiting consumes the API deadline. Expect possible missing group entries or HTTP 504.
 No queue for regular traffic, no guarantee of bandwidth or latency. Goroutines can still queue.
@@ -126,4 +126,24 @@ not clicks. Group and node counters require manual-gate. Phases are aggregate,
 overlapping microseconds for checks only. Resolve may hit cache. TLS means HTTP target TLS.
 Wait histogram includes all admissions, in integer milliseconds, final bin unbounded.
 Compare same-process deltas with a fixed node and workload. Measure actual foreground latency
-separately. Roll back with service stopped, restoring Lab6 binary AND original config.
+separately. Roll back with service stopped, restoring Lab7 binary AND original config.
+
+## Lab8 recovery experiment
+Keep Lab7-A unchanged for control. All additions default off. The sample enables both independent knobs.
+recovery-cool-s=180 (0..600) schedules at most one trailing batch per HealthCheck
+after completion, only on fresh recovery triggers. recovery-max-s=300 (cool..600)
+caps the doubled interval for consecutive windows with repeated failures. Set equal
+to cool for no doubling. This bounds deferral, not network/queue or batch completion.
+Checks for mixed or unmarked providers bypass batch deferral. Only identical HealthCheck
+instances merge. A transition to no known alive proxy for a registered test URL can
+bypass once on a trigger; continued all-down requests get at most 30 s cooldown.
+No independent outage detection. Manual and periodic triggers bypass this scheduler,
+but retain upstream singleDo and normal shared queue limits. Replacement/close cancels timers.
+recovery-limit=2 (0..4 and <= global limit) caps marked recovery probes across providers.
+This may lengthen recovery. It does not reserve bandwidth for foreground traffic.
+Read X-Entry-Lab8 on the same authenticated stats GET. refused/threshold count group
+triggers across the process. requests count provider calls. bypass counts ungated calls.
+runs/completed count gated batch callbacks, not node tests (upstream may coalesce).
+merged includes active or pending duplicates. deferred counts timers, cancelled includes
+superseded timers. gc_ge10 and gc_ge50 are lower bounds from Go GC pause histograms.
+Rollback with Paxora stopped: restore both exact Lab7 binary and saved configuration.

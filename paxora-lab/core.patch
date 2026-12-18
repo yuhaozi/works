@@ -87,7 +87,7 @@ index 9ca0bdc..b087265 100644
  		return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
  	}
 diff --git a/adapter/outboundgroup/groupbase.go b/adapter/outboundgroup/groupbase.go
-index eed45e0..50738f3 100644
+index eed45e0..39fe097 100644
 --- a/adapter/outboundgroup/groupbase.go
 +++ b/adapter/outboundgroup/groupbase.go
 @@ -1,6 +1,7 @@
@@ -111,7 +111,46 @@ index eed45e0..50738f3 100644
  			if err == nil {
  				lock.Lock()
  				mp[proxy.Name()] = delay
-@@ -311,7 +316,7 @@ func (gb *GroupBase) healthCheck() {
+@@ -273,12 +278,14 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
+ 
+ 	go func() {
+ 		if strings.Contains(err.Error(), "connection refused") {
++            paxentry.DialTrigger(true)
+ 			fn()
+ 			return
+ 		}
+ 
+ 		gb.failedTestMux.Lock()
+-		defer gb.failedTestMux.Unlock()
++		trigger:=false
++        defer func(){gb.failedTestMux.Unlock();if trigger{paxentry.DialTrigger(false);fn()}}()
+ 
+ 		gb.failedTimes++
+ 		if gb.failedTimes == 1 {
+@@ -293,34 +300,35 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
+ 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
+ 			if gb.failedTimes >= gb.maxFailedTimes {
+ 				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+-				fn()
++				trigger=true
+ 			}
+ 		}
+ 	}()
+ }
+ 
+ func (gb *GroupBase) healthCheck() {
+-	if gb.failedTesting.Load() {
+-		return
+-	}
+-
+-	gb.failedTesting.Store(true)
++	gb.failedTestMux.Lock()
++    if gb.failedTesting.Load(){gb.failedTestMux.Unlock();paxentry.BusyGroup();return}
++    gb.failedTesting.Store(true)
++    gb.failedTestMux.Unlock()
+ 	wg := sync.WaitGroup{}
+ 	for _, proxyProvider := range gb.providers {
+ 		wg.Add(1)
  		proxyProvider := proxyProvider
  		go func() {
  			defer wg.Done()
@@ -120,8 +159,20 @@ index eed45e0..50738f3 100644
  		}()
  	}
  
+ 	wg.Wait()
+-	gb.failedTesting.Store(false)
++	gb.failedTestMux.Lock();defer gb.failedTestMux.Unlock()
++ gb.failedTesting.Store(false)
+ 	gb.failedTimes = 0
+ }
+ 
+ func (gb *GroupBase) onDialSuccess() {
++ gb.failedTestMux.Lock();defer gb.failedTestMux.Unlock()
+ 	if !gb.failedTesting.Load() {
+ 		gb.failedTimes = 0
+ 	}
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..cd545f3 100644
+index 822a00d..8ca0a56 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
 @@ -1,9 +1,11 @@
@@ -136,7 +187,13 @@ index 822a00d..cd545f3 100644
  	"time"
  
  	"github.com/metacubex/mihomo/common/atomic"
-@@ -32,25 +34,28 @@ type HealthCheck struct {
+@@ -27,30 +29,34 @@ type extraOption struct {
+ }
+ 
+ type HealthCheck struct {
++ recovery paxentry.RecoveryGate
+ 	ctx            context.Context
+ 	ctxCancel      context.CancelFunc
  	url            string
  	extra          map[string]*extraOption
  	mu             sync.Mutex
@@ -169,18 +226,19 @@ index 822a00d..cd545f3 100644
  			} else {
  				log.Debugln("Skip once health check because we are lazy")
  			}
-@@ -62,7 +67,9 @@ func (hc *HealthCheck) process() {
+@@ -62,7 +68,10 @@ func (hc *HealthCheck) process() {
  }
  
  func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
 -	hc.proxies = proxies
 +	hc.proxyMu.Lock();defer hc.proxyMu.Unlock()
 + hc.proxies = proxies
-+	hc.policy.Reset()
++	hc.recovery.Reset()
++ hc.policy.Reset()
  }
  
  func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
-@@ -120,12 +127,23 @@ func (hc *HealthCheck) touch() {
+@@ -120,12 +129,23 @@ func (hc *HealthCheck) touch() {
  	hc.lastTouch.Store(time.Now())
  }
  
@@ -207,7 +265,7 @@ index 822a00d..cd545f3 100644
  		id := utils.NewUUIDV4().String()
  		log.Debugln("Start New Health Checking {%s}", id)
  		b := new(errgroup.Group)
-@@ -133,21 +151,26 @@ func (hc *HealthCheck) check() {
+@@ -133,21 +153,26 @@ func (hc *HealthCheck) check() {
  
  		// execute default health check
  		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
@@ -239,7 +297,7 @@ index 822a00d..cd545f3 100644
  	url = strings.TrimSpace(url)
  	if len(url) == 0 {
  		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
-@@ -168,7 +191,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -168,7 +193,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  		}
  	}
  
@@ -248,7 +306,7 @@ index 822a00d..cd545f3 100644
  		// skip proxies that do not require health check
  		if filterReg != nil {
  			if match, _ := filterReg.MatchString(proxy.Name()); !match {
-@@ -178,10 +201,32 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -178,10 +203,32 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
@@ -285,15 +343,16 @@ index 822a00d..cd545f3 100644
  			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
  			return nil
  		})
-@@ -190,6 +235,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -190,6 +237,8 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  func (hc *HealthCheck) close() {
  	hc.ctxCancel()
-+	hc.policy.Reset()
++	hc.recovery.Reset()
++ hc.policy.Reset()
  }
  
  func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {
-@@ -212,6 +258,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+@@ -212,6 +261,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
  		interval:       time.Duration(interval) * time.Second,
  		lazy:           lazy,
  		expectedStatus: expectedStatus,
@@ -304,10 +363,10 @@ index 822a00d..cd545f3 100644
  }
 diff --git a/adapter/provider/pax_health_test.go b/adapter/provider/pax_health_test.go
 new file mode 100644
-index 0000000..94f97f8
+index 0000000..c3f9cc5
 --- /dev/null
 +++ b/adapter/provider/pax_health_test.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,152 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package provider
 +import(
@@ -439,8 +498,29 @@ index 0000000..94f97f8
 + if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil||policy.Skipped!=1{t.Fatal(paxentry.PolicyStats(),err)}
 + t.Log("periodic cooldown skip, immediate manual bypass and successful recovery passed",paxentry.PolicyStats())
 +}
++
++func TestPaxRecoveryFixture(t *testing.T){
++ if os.Getenv("PAX_PATH_TEST")!="lab8"{t.Skip("isolated")}
++ f:=&fixture{}
++ ps:=make([]C.Proxy,141);for i:=range ps{ps[i]=f}
++ h:=NewHealthCheck(ps,"http://fixture.invalid",500,60,false,nil)
++ defer h.close()
++ a:=&baseProvider{healthCheck:h};b:=&baseProvider{healthCheck:h}
++ if !paxentry.RecoveryEnabled(){t.Fatal("config")}
++ a.PaxRecovery()
++ for i:=0;i<20;i++{b.PaxRecovery()}
++ if f.calls.Load()!=141||f.peak.Load()>2{t.Fatal(f.calls.Load(),f.peak.Load())}
++ h.singleDo.Reset();b.PaxManual()
++ if f.calls.Load()!=282{t.Fatal("manual blocked")}
++ var s map[string]uint64
++ if json.Unmarshal([]byte(paxentry.Stats8()),&s)!=nil||s["requests"]!=21||s["deferred"]!=1||s["merged"]!=19||s["pending"]!=1||s["peak"]!=2{t.Fatal(paxentry.Stats8())}
++ t.Log("Lab8 fixture",paxentry.Stats8())
++ h.setProxies(ps)
++ h.singleDo.Reset();a.PaxRecovery()
++ if f.calls.Load()!=423{t.Fatal("stale gate")}
++}
 diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
-index fa7d56b..39d9696 100644
+index fa7d56b..9a42adb 100644
 --- a/adapter/provider/provider.go
 +++ b/adapter/provider/provider.go
 @@ -1,6 +1,7 @@
@@ -451,16 +531,41 @@ index fa7d56b..39d9696 100644
  	"encoding/json"
  	"errors"
  	"fmt"
-@@ -68,6 +69,8 @@ func (bp *baseProvider) Initial() error {
+@@ -68,6 +69,33 @@ func (bp *baseProvider) Initial() error {
  	return nil
  }
  
-+func(bp *baseProvider) PaxRecovery(){bp.healthCheck.checkSource(paxentry.Recovery)}
++func(bp *baseProvider) PaxRecovery(){
++ h:=bp.healthCheck
++ run:=func(){h.checkSource(paxentry.Recovery)}
++ eligible,down:=false,false
++ if paxentry.RecoveryEnabled(){
++  h.proxyMu.RLock();ps:=h.proxies;h.proxyMu.RUnlock()
++  eligible=len(ps)>0
++  h.mu.Lock()
++  urls:=make([]string,0,len(h.extra)+1)
++  if h.url!=""{urls=append(urls,h.url)}
++  for url:=range h.extra{urls=append(urls,url)}
++  h.mu.Unlock()
++  // Never defer unrelated or mixed-provider checks.
++  for _,p:=range ps{
++   if p.Type()!=C.Shadowsocks||!paxentry.Matches(p.Addr()){eligible=false;break}
++  }
++  if eligible{
++   for _,url:=range urls{
++    alive:=false
++    for _,p:=range ps{if p.AliveForTestUrl(url){alive=true;break}}
++    if !alive{down=true;break}
++   }
++  }
++ }
++ h.recovery.Request(h.ctx,eligible,down,run)
++}
 +func(bp *baseProvider) PaxManual(){bp.healthCheck.checkSource(paxentry.ProviderAPI)}
  func (bp *baseProvider) HealthCheck() {
  	bp.healthCheck.check()
  }
-@@ -107,7 +110,15 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+@@ -107,7 +135,15 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
  	bp.version += 1
  	bp.healthCheck.setProxies(proxies)
  	if bp.healthCheck.auto() {
@@ -539,7 +644,7 @@ index c060cc8..35ea32d 100644
  }
  
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
-index e8623b5..0122477 100644
+index e8623b5..d632878 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -550,13 +655,14 @@ index e8623b5..0122477 100644
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,14 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
+@@ -67,6 +68,15 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
 + if r.URL.Query().Get("entry-stats")=="1" {
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
 +  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
++  w.Header().Set("X-Entry-Lab8",paxentry.Stats8())
 +  w.Header().Set("X-Entry-Lab7",paxentry.Stats7())
 +  w.Header().Set("X-Entry-Policy",paxentry.PolicyStats())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
@@ -565,7 +671,7 @@ index e8623b5..0122477 100644
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
  }
-@@ -122,10 +131,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+@@ -122,10 +132,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
  
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  
@@ -808,7 +914,7 @@ index 0000000..7d0f699
 +func(g *fairGate)release(){g.mu.Lock();g.used--;g.dispatch();g.mu.Unlock()}
 diff --git a/internal/paxentry/lab7.go b/internal/paxentry/lab7.go
 new file mode 100644
-index 0000000..dea66e9
+index 0000000..ff6ee11
 --- /dev/null
 +++ b/internal/paxentry/lab7.go
 @@ -0,0 +1,153 @@
@@ -895,7 +1001,7 @@ index 0000000..dea66e9
 +func runGate(pool *pool,ctx context.Context,owner uint64,src Source)(Completion,bool){
 + start:=time.Now()
 + stats7.Lock();stats7.Sources[src].Requests++;stats7.Unlock()
-+ done,ok:=pool.enterFor(ctx,owner)
++ done,ok:=pool.enterKind(ctx,owner,src==Recovery)
 + stats7.Lock()
 + if !ok{stats7.Sources[src].Before++;stats7.Unlock();return nil,false}
 + stats7.Sources[src].Started++;stats7.recordWait(time.Since(start).Milliseconds());stats7.Unlock()
@@ -1179,10 +1285,10 @@ index 0000000..015f478
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..461720f
+index 0000000..08992d5
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,276 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1201,6 +1307,8 @@ index 0000000..461720f
 +
 +// Immutable startup options. There is no dynamic controller or background sampler.
 +type options struct {
++ cool,maxCool time.Duration
++ recLimit int
 + limit int
 + stagger time.Duration
 + coalesce,fair,manual,shareAuto bool
@@ -1221,6 +1329,9 @@ index 0000000..461720f
 +  n,err:=strconv.Atoi(value)
 +  if err!=nil{return defaults(),false}
 +  switch key{
++  case "recovery-cool-s":if n<0||n>600{return defaults(),false};o.cool=time.Duration(n)*time.Second
++  case "recovery-max-s":if n<0||n>600{return defaults(),false};o.maxCool=time.Duration(n)*time.Second
++  case "recovery-limit":if n<0||n>4{return defaults(),false};o.recLimit=n
 +  case "manual-gate":if n<0||n>1{return defaults(),false};o.manual=n==1
 +  case "share-auto":if n<0||n>1{return defaults(),false};o.shareAuto=n==1
 +  case "refresh-gap-ms":if n<0||n>2000{return defaults(),false};o.refreshGap=time.Duration(n)*time.Millisecond
@@ -1233,6 +1344,8 @@ index 0000000..461720f
 +  default:return defaults(),false
 +  }
 + }
++ if o.maxCool==0{o.maxCool=o.cool}
++ if o.maxCool<o.cool||o.recLimit>o.limit||o.cool==0&&o.maxCool!=0{return defaults(),false}
 + if o.shareAuto&&(o.backoff>0||o.coalesce){return defaults(),false}
 + return o,len(seen)>0
 +}
@@ -1257,6 +1370,7 @@ index 0000000..461720f
 + WaitMaxMs uint64 `json:"admitted_queue_ms_max"`
 +}
 +type pool struct{
++ recovery chan struct{}
 + slots chan struct{}
 + gate chan struct{}
 + stagger time.Duration
@@ -1270,6 +1384,7 @@ index 0000000..461720f
 +}
 +func newPool(o options)*pool{
 + g:=&pool{slots:make(chan struct{},o.limit),gate:make(chan struct{},1),stagger:o.stagger,warn:o.warn}
++ if o.recLimit>0{g.recovery=make(chan struct{},o.recLimit)}
 + if o.fair{g.fair=&fairGate{limit:o.limit}}
 + return g
 +}
@@ -1344,6 +1459,9 @@ index 0000000..461720f
 +// At most one spacing timer exists at a time; all waits observe cancellation.
 +func(g *pool)enter(ctx context.Context)(Completion,bool){return g.enterFor(ctx,0)}
 +func(g *pool)enterFor(ctx context.Context,owner uint64)(Completion,bool){
++ return g.enterKind(ctx,owner,false)
++}
++func(g *pool)enterKind(ctx context.Context,owner uint64,recovery bool)(Completion,bool){
 + begin:=time.Now()
 + var waitID uint64
 + queued,slot,admitted:=false,false,false
@@ -1361,15 +1479,29 @@ index 0000000..461720f
 +  if g.c.Waiting>g.c.PeakWaiting{g.c.PeakWaiting=g.c.Waiting}
 +  g.mu.Unlock()
 + }
++ var held bool
++ var dec func()
++ release:=func(){
++  if dec!=nil{dec()}
++  if slot{g.releaseSlot()}
++  if held{<-g.recovery}
++ }
 + defer func(){
 +  if admitted{return}
 +  g.mu.Lock()
 +  if queued{g.endWait(waitID)}
 +  g.c.CancelBefore++
 +  g.mu.Unlock()
-+  if slot{g.releaseSlot()}
++  release()
 + }()
 + if ctx.Err()!=nil{return nil,false}
++ if recovery&&g.recovery!=nil{
++  select{case g.recovery<-struct{}{}:default:
++   markWaiting()
++   select{case <-ctx.Done():return nil,false;case g.recovery<-struct{}{}:}
++  }
++  held=true
++ }
 + if g.fair!=nil{
 +  if !g.fair.acquire(ctx,owner,markWaiting){return nil,false}
 +  slot=true
@@ -1410,6 +1542,7 @@ index 0000000..461720f
 +  g.c.WaitTotalMs+=ms
 +  if ms>g.c.WaitMaxMs{g.c.WaitMaxMs=ms}
 + }
++ if recovery{dec=recoveryStarted()}
 + g.c.Started++
 + g.c.Live++
 + if g.c.Live>g.c.Peak{g.c.Peak=g.c.Live}
@@ -1428,7 +1561,7 @@ index 0000000..461720f
 +   default:g.c.Failed++
 +   }
 +   g.mu.Unlock()
-+   g.releaseSlot()
++   release()
 +  })
 + },true
 +}
@@ -1711,4 +1844,167 @@ index 0000000..744e6a9
 + next,ok:=g.enterFor(ctx,3);if !ok{t.Fatal("slot leaked")};next(12,nil,nil)
 + if g.snapshot().Waiting!=0||g.snapshot().Live!=0{t.Fatal(g.snapshot())}
 + t.Log("provider rotation 2,1,3,1; cancellation and queue warning verified")
++}
+diff --git a/internal/paxentry/recovery.go b/internal/paxentry/recovery.go
+new file mode 100644
+index 0000000..a223f80
+--- /dev/null
++++ b/internal/paxentry/recovery.go
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import(
++ "context"
++ "encoding/json"
++ "runtime/metrics"
++ "sync"
++ "sync/atomic"
++ "time"
++)
++
++// Scope is a single HealthCheck instance. Different providers and URLs
++// must never accidentally satisfy one another's recovery requests.
++type RecoveryGate struct{
++ mu sync.Mutex
++ active bool
++ next time.Time
++ timer *time.Timer
++ generation uint64
++ repeated bool
++ allDown bool
++}
++type recMetrics struct{
++ refused,threshold,busy,requests,bypass,merged,deferred,runs,completed,urgent,cancelled,elapsed,backoffs,live,peak,pending atomic.Uint64
++}
++var rec recMetrics
++func DialTrigger(refused bool){if refused{rec.refused.Add(1)}else{rec.threshold.Add(1)}}
++func BusyGroup(){rec.busy.Add(1)}
++func RecoveryEnabled()bool{return hostDigest!=""&&settings.cool>0}
++func Stats8()string{
++ s:=[]metrics.Sample{{Name:"/sched/pauses/total/gc:seconds"}}
++ metrics.Read(s)
++ out:=map[string]any{"cool_s":int(settings.cool/time.Second),"max_s":int(settings.maxCool/time.Second),"cap":settings.recLimit,
++ "refused":rec.refused.Load(),"threshold":rec.threshold.Load(),"group_busy":rec.busy.Load(),"requests":rec.requests.Load(),"bypass":rec.bypass.Load(),
++ "merged":rec.merged.Load(),"deferred":rec.deferred.Load(),"runs":rec.runs.Load(),"completed":rec.completed.Load(),"emergency":rec.urgent.Load(),
++ "cancelled":rec.cancelled.Load(),"elapsed_ms":rec.elapsed.Load(),"backoffs":rec.backoffs.Load(),"active":rec.live.Load(),"peak":rec.peak.Load(),"pending":rec.pending.Load()}
++ if s[0].Value.Kind()==metrics.KindFloat64Histogram{
++  h:=s[0].Value.Float64Histogram()
++  var n,slow,very uint64
++  for i,c:=range h.Counts{n+=c;if h.Buckets[i]>=.01{slow+=c};if h.Buckets[i]>=.05{very+=c}}
++  out["gc_pauses"]=n;out["gc_ge10"]=slow;out["gc_ge50"]=very
++ }
++ b,_:=json.Marshal(out);return string(b)
++}
++func(g *RecoveryGate)cancelLocked(){
++ if g.timer!=nil{g.timer.Stop();g.timer=nil;rec.pending.Add(^uint64(0));rec.cancelled.Add(1)}
++}
++func(g *RecoveryGate)Reset(){
++ g.mu.Lock();defer g.mu.Unlock()
++ g.cancelLocked();g.generation++;g.next=time.Time{};g.active=false;g.repeated=false;g.allDown=false
++}
++func(g *RecoveryGate)Request(ctx context.Context,eligible,down bool,fn func()){
++ rec.requests.Add(1)
++ if !RecoveryEnabled()||!eligible{rec.bypass.Add(1);if ctx.Err()==nil{fn()};return}
++ g.request(ctx,settings.cool,settings.maxCool,down,fn)
++}
++func(g *RecoveryGate)request(ctx context.Context,cool,max time.Duration,down bool,fn func()){
++ g.mu.Lock()
++ if ctx.Err()!=nil{g.mu.Unlock();return}
++ if g.active{rec.merged.Add(1);g.mu.Unlock();return}
++ gen:=g.generation
++ now:=time.Now()
++ if down&&!g.allDown{
++  g.cancelLocked();rec.urgent.Add(1)
++ }else if now.Before(g.next){
++  if g.timer!=nil{rec.merged.Add(1);g.mu.Unlock();return}
++  rec.pending.Add(1);rec.deferred.Add(1)
++  var timer *time.Timer
++  timer=time.AfterFunc(g.next.Sub(now),func(){
++   g.mu.Lock()
++   if gen!=g.generation||g.timer!=timer{g.mu.Unlock();return}
++   g.timer=nil;rec.pending.Add(^uint64(0))
++   if ctx.Err()!=nil{rec.cancelled.Add(1);g.mu.Unlock();return}
++   g.active=true;g.mu.Unlock()
++   g.run(ctx,gen,cool,max,true,down,fn)
++  })
++  g.timer=timer;g.mu.Unlock();return
++ }else{g.cancelLocked()}
++ g.active=true;g.mu.Unlock()
++ g.run(ctx,gen,cool,max,false,down,fn)
++}
++func(g *RecoveryGate)run(ctx context.Context,gen uint64,cool,max time.Duration,repeat,down bool,fn func()){
++ start:=time.Now()
++ if ctx.Err()==nil{rec.runs.Add(1);fn();rec.completed.Add(1);rec.elapsed.Add(uint64(time.Since(start).Milliseconds()))}
++ g.mu.Lock();defer g.mu.Unlock()
++ if gen!=g.generation{return}
++ g.active=false;g.allDown=down
++ delay:=cool
++ // Consecutive windows with fresh dial-failure triggers only.
++ if repeat&&g.repeated&&max>cool{delay=min(max,2*cool);rec.backoffs.Add(1)}
++ g.repeated=repeat
++ if down{delay=min(delay,30*time.Second)}
++ g.next=time.Now().Add(delay)
++}
++func recoveryStarted()func(){
++ n:=rec.live.Add(1)
++ for p:=rec.peak.Load();n>p;p=rec.peak.Load(){if rec.peak.CompareAndSwap(p,n){break}}
++ return func(){rec.live.Add(^uint64(0))}
++}
+diff --git a/internal/paxentry/recovery_test.go b/internal/paxentry/recovery_test.go
+new file mode 100644
+index 0000000..9d5e897
+--- /dev/null
++++ b/internal/paxentry/recovery_test.go
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import("context";"encoding/json";"sync";"sync/atomic";"testing";"time")
++func TestPaxRecoveryBurst(t *testing.T){
++ var g RecoveryGate
++ ctx:=context.Background()
++ var calls atomic.Int32
++ ready:=make(chan struct{});stop:=make(chan struct{});done:=make(chan struct{})
++ fn:=func(){if calls.Add(1)==1{close(ready);<-stop}}
++ ask:=func(){g.request(ctx,time.Minute,2*time.Minute,false,fn)}
++ go func(){ask();close(done)}()
++ <-ready
++ var wg sync.WaitGroup
++ for i:=0;i<141;i++{wg.Add(1);go func(){defer wg.Done();ask()}()}
++ wg.Wait();close(stop);<-done
++ for i:=0;i<141;i++{ask()}
++ if calls.Load()!=1||rec.pending.Load()!=1{t.Fatal("dedup")}
++ g.request(ctx,time.Minute,time.Minute,true,fn)
++ if calls.Load()!=2||rec.pending.Load()!=0{t.Fatal("emergency")}
++ ask();g.Reset()
++ if rec.pending.Load()!=0{t.Fatal("timer leak")}
++ ask();if calls.Load()!=3{t.Fatal("generation")}
++ t.Log(Stats8())
++}
++func TestPaxDelayedRecovery(t *testing.T){
++ var g RecoveryGate
++ ctx,cancel:=context.WithCancel(context.Background());defer cancel()
++ ch:=make(chan time.Time,8)
++ ask:=func(){g.request(ctx,70*time.Millisecond,100*time.Millisecond,false,func(){ch<-time.Now()})}
++ ask();a:=<-ch
++ for i:=0;i<2;i++{
++  ask();ask()
++  select{case b:=<-ch:if b.Sub(a)<65*time.Millisecond{t.Fatal("too early")};a=b
++  case <-time.After(time.Second):t.Fatal("starved")}
++  for {g.mu.Lock();busy:=g.active;g.mu.Unlock();if !busy{break};time.Sleep(time.Millisecond)}
++ }
++ if rec.backoffs.Load()==0{t.Fatal("missing backoff")}
++ ask();cancel();g.Reset()
++ select{case <-ch:t.Fatal("stale");case <-time.After(130*time.Millisecond):}
++ if !json.Valid([]byte(Stats8())){t.Fatal("stats")}
++}
++func TestPaxRecoveryPool(t *testing.T){
++ g:=newPool(options{limit:4,recLimit:2,fair:true})
++ ctx:=context.Background()
++ a,_:=g.enterKind(ctx,1,true);b,_:=g.enterKind(ctx,2,true)
++ c,cancel:=context.WithTimeout(ctx,20*time.Millisecond);defer cancel()
++ if _,ok:=g.enterKind(c,3,true);ok{t.Fatal("cap")}
++ x,_:=g.enterKind(ctx,4,false);y,_:=g.enterKind(ctx,5,false)
++ for _,fn:=range []Completion{a,b,x,y}{fn(1,nil,nil);fn(1,nil,nil)}
++ if g.snapshot().Peak!=4||g.snapshot().Waiting!=0||len(g.recovery)!=0{t.Fatal(g.snapshot())}
++ for _,s:=range []string{"recovery-cool-s=601","recovery-cool-s=100\nrecovery-max-s=20","concurrency=1\nrecovery-limit=2"}{if _,ok:=parseOptions(s);ok{t.Fatal(s)}}
 +}

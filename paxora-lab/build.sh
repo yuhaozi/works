@@ -49,9 +49,11 @@ PAX_PATH_TEST=on PAX_EXPECT_CONFIG=invalid "$tmp/sstest" -test.run '^TestPaxChec
 printf 'concurrency=4\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=10\n' > "$tmp/paxentry.conf"
 PAX_PATH_TEST=policy "$tmp/sstest" -test.run '^TestPaxProviderPolicy$' -test.timeout=15s -test.v
 rm "$tmp/paxentry.conf"
+cp "$ROOT/paxentry.conf.example" "$tmp/paxentry.conf"
+PAX_PATH_TEST=lab8 "$tmp/sstest" -test.run '^TestPaxRecoveryFixture$' -test.timeout=20s -test.v
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab7' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab8' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -164,7 +166,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab7 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab8 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -259,6 +261,8 @@ def pipe_case(binary, root):
             if not request(): raise RuntimeError("foreground body")
             for job in jobs: job.result()
         r=api("/proxies/DIRECT?entry-stats=1")
+        lab8=json.loads(r.getheader("X-Entry-Lab8"))
+        assert lab8["cool_s"]==0 and lab8["cap"]==0 and "gc_pauses" in lab8
         lab=json.loads(r.getheader("X-Entry-Lab7"))
         print("Lab7 encrypted fixture",lab)
         if not lab["manual_gate"] or lab["sources"]["node_api"]["finished"]!=12 or lab["phases"]["first_http"]["n"]<12 or json.loads(r.getheader("X-Entry-Stats-V2"))["peak_active"]>4:
