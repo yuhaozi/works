@@ -1847,7 +1847,7 @@ index 0000000..744e6a9
 +}
 diff --git a/internal/paxentry/recovery.go b/internal/paxentry/recovery.go
 new file mode 100644
-index 0000000..a223f80
+index 0000000..114d058
 --- /dev/null
 +++ b/internal/paxentry/recovery.go
 @@ -0,0 +1,99 @@
@@ -1940,9 +1940,9 @@ index 0000000..a223f80
 + g.active=false;g.allDown=down
 + delay:=cool
 + // Consecutive windows with fresh dial-failure triggers only.
-+ if repeat&&g.repeated&&max>cool{delay=min(max,2*cool);rec.backoffs.Add(1)}
++ if repeat&&g.repeated&&max>cool{delay=2*cool;if delay>max{delay=max};rec.backoffs.Add(1)}
 + g.repeated=repeat
-+ if down{delay=min(delay,30*time.Second)}
++ if down&&delay>30*time.Second{delay=30*time.Second}
 + g.next=time.Now().Add(delay)
 +}
 +func recoveryStarted()func(){
