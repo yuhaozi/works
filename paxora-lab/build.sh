@@ -192,11 +192,11 @@ def pipe_case(binary, root):
         def start(name,config,port):
             d=root/name
             d.mkdir()
-            cfg={"mode":"rule","log-level":"silent","allow-lan":False,"bind-address":local,
+            cfg={"mode":"rule","log-level":"warning","allow-lan":False,"bind-address":local,
                  "ipv6":False,"dns":{"enable":False}}
             cfg.update(config)
             proc=subprocess.Popen([str(root/"mihomo"),"-d",str(d),"-f","-"],stdin=subprocess.PIPE,
-                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                  stdout=None,stderr=None)
             def cleanup():
                 proc.terminate()
                 try: proc.wait(timeout=3)
@@ -207,7 +207,11 @@ def pipe_case(binary, root):
             for _ in range(100):
                 if proc.poll() is not None: raise RuntimeError(name+" exited")
                 try:
-                    with socket.create_connection((local,port),timeout=.2): return proc
+                    with socket.create_connection((local,port),timeout=.2): pass
+                    # Listeners can bind before the rule engine has finished startup.
+                    time.sleep(.5)
+                    if proc.poll() is not None: raise RuntimeError(name+" terminated during startup")
+                    return proc
                 except OSError: time.sleep(.05)
             raise RuntimeError(name+" listener unavailable")
         shutil.copy2(binary,root/"mihomo")
