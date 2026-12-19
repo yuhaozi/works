@@ -4,6 +4,4 @@ coalesce=0
 fair-queue=1
 backoff-max-ms=0
 queue-warn-ms=5000
-manual-gate=1
-refresh-gap-ms=0
-share-auto=0
+entry-mode=2

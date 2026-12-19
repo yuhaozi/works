@@ -1,7 +1,7 @@
-name: Mihomo ARM64 Lab7 offline checks
+name: Mihomo ARM64 Lab9 offline checks
 on:
   push:
-    branches: [paxora-mtk-v11935-lab7]
+    branches: [paxora-mtk-v11935-lab9]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
       - run: bash paxora-lab/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: mihomo-v1.19.35-arm64-lab7
+          name: mihomo-v1.19.35-arm64-lab9
           path: paxora-lab/out/
           if-no-files-found: error
           retention-days: 7

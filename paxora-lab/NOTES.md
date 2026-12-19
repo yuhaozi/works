@@ -1,3 +1,22 @@
+# Mihomo v1.19.35-entry-lab9
+
+Based on Lab7 d0d2f51d3ae451535eba8cf28bb93c280e32a69d. Baseline retains Lab7 behavior.
+entry-mode=1 counts eligible single-IP connects. entry-mode=2 enables sequential failover.
+Only the startup digest matched plain SS host for eligible private IPv4 HTTPS client
+traffic (HTTP/HTTPS/REDIR, target port 443) participates. No health checks, plugins,
+direct, UDP, mixed/private DNS answers or resolution failures. No application replay.
+Candidates are current public IPv4 DNS answers, optional operator trusted entry-spare
+(public IPv4), and a successful address seen in DNS within 90 s (not TTL aware).
+Do not enable with strict pinning. A spare persists until removed and restarted.
+Verify ownership before use. No fallback if there is only one known address.
+At most two simultaneous retry-capable requests. Others take a single attempt.
+With two live choices, allow 1.5 s for first connect and 5 s total or earlier caller deadline.
+Two timeouts cool the IP across ports for 30 s. Current DNS order resumes afterwards.
+The protected entry stats response adds X-Entry-Lab9. Counters describe socket setup only.
+Offline fixtures cannot establish production reachability or streaming quality.
+
+## Historical Lab7 baseline notes
+
 # Mihomo v1.19.35-entry-lab7 — provider pacing experiment
 
 GPL-3.0. Independent experimental branch derived from Lab6 commit

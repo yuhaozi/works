@@ -478,7 +478,7 @@ index fa7d56b..39d9696 100644
  }
  
 diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
-index 6a05c8b..393872e 100644
+index 6a05c8b..0f88d6e 100644
 --- a/component/dialer/dialer.go
 +++ b/component/dialer/dialer.go
 @@ -1,6 +1,7 @@
@@ -489,7 +489,7 @@ index 6a05c8b..393872e 100644
  	"context"
  	"errors"
  	"fmt"
-@@ -50,12 +51,20 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+@@ -50,12 +51,25 @@ func DialContext(ctx context.Context, network, address string, options ...Option
  		network = fmt.Sprintf("%s%d", network, opt.network)
  	}
  
@@ -505,6 +505,11 @@ index 6a05c8b..393872e 100644
 +  paxentry.ResolutionError(ctx,address)
 +  return nil,err
 + }
++ if (network=="tcp" || network=="tcp4") && !opt.tfo && !opt.mpTcp && paxentry.CanRoute9(ctx,address,ips) {
++  return paxentry.Dial9(ctx,address,ips,func(c context.Context, ip netip.Addr)(net.Conn,error){
++   return dialContext(c,network,ip,port,opt)
++  })
++ }
 + if (network=="tcp" || network=="tcp4") && !opt.tfo && !opt.mpTcp && len(ips)==1 && paxentry.Selected(ctx,address,ips[0]) {
 +   ip:=ips[0]
 +   return paxentry.Dial(ctx,address,func(c context.Context)(net.Conn,error){
@@ -515,7 +520,7 @@ index 6a05c8b..393872e 100644
  
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
-@@ -137,7 +146,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
+@@ -137,7 +151,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
  	return lc, address, nil
  }
  
@@ -539,7 +544,7 @@ index c060cc8..35ea32d 100644
  }
  
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
-index e8623b5..0122477 100644
+index e8623b5..d62e69f 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -550,7 +555,7 @@ index e8623b5..0122477 100644
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,14 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
+@@ -67,6 +68,15 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
@@ -558,6 +563,7 @@ index e8623b5..0122477 100644
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
 +  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
 +  w.Header().Set("X-Entry-Lab7",paxentry.Stats7())
++  w.Header().Set("X-Entry-Lab9",paxentry.Stats9())
 +  w.Header().Set("X-Entry-Policy",paxentry.PolicyStats())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
 + }
@@ -565,7 +571,7 @@ index e8623b5..0122477 100644
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
  }
-@@ -122,10 +131,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+@@ -122,10 +132,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
  
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  
@@ -1017,6 +1023,235 @@ index 0000000..e0d56af
 + ctx,cancel:=context.WithCancel(context.Background());cancel()
 + if g.wait(ctx,time.Second)||!g.wait(context.Background(),time.Second){t.Fatal("refresh cancellation")}
 +}
+diff --git a/internal/paxentry/lab9.go b/internal/paxentry/lab9.go
+new file mode 100644
+index 0000000..0491a62
+--- /dev/null
++++ b/internal/paxentry/lab9.go
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "encoding/json"
++ "errors"
++ "net"
++ "net/netip"
++ "sync"
++ "time"
++)
++
++// A single immutable host digest scopes the table across ports.
++// No background probes. A fallback success never refreshes a DNS observation.
++type endpoint9 struct {
++ seen,ok,until time.Time
++ streak int
++}
++type router9 struct {
++ sync.Mutex
++ table map[netip.Addr]endpoint9
++ count map[string]uint64
++ slots chan struct{}
++}
++func newRouter9()*router9{
++ return &router9{table:make(map[netip.Addr]endpoint9),count:make(map[string]uint64),slots:make(chan struct{},2)}
++}
++var front9=newRouter9()
++func eligible9(ctx context.Context,addr string,ips []netip.Addr,mode int)bool{
++ if mode==0||len(ips)==0||len(ips)>8||IsCheck(ctx)||(mode==1&&len(ips)!=1){return false}
++ for _,ip:=range ips{if !Selected(ctx,addr,ip){return false}}
++ return true
++}
++func CanRoute9(ctx context.Context,addr string,ips []netip.Addr)bool{
++ return eligible9(ctx,addr,ips,settings.entryMode)
++}
++func(g *router9)inc(k string){g.Lock();g.count[k]++;g.Unlock()}
++func(g *router9)plan(now time.Time,ips []netip.Addr,o options)[]netip.Addr{
++ g.Lock();defer g.Unlock()
++ g.count["requests"]++
++ picks:=make([]netip.Addr,0,10)
++ add:=func(a netip.Addr){
++  for _,b:=range picks{if a==b{return}}
++  picks=append(picks,a)
++ }
++ for _,a:=range ips{
++  add(a)
++  e:=g.table[a];e.seen=now;g.table[a]=e
++ }
++ if len(g.table)>16{
++  for a,e:=range g.table{if e.seen!=now{delete(g.table,a)}}
++ }
++ if o.entryMode!=2{return picks}
++ if Public(o.spare){add(o.spare)}
++ var recent netip.Addr
++ var last time.Time
++ for a,e:=range g.table{
++  if now.Sub(e.seen)>90*time.Second||now.Sub(e.ok)>90*time.Second||now.Before(e.until){continue}
++  found:=false
++  for _,p:=range picks{if p==a{found=true;break}}
++  if !found&&e.ok.After(last){recent=a;last=e.ok}
++ }
++ if recent.IsValid(){add(recent)}
++ if len(picks)<2{g.count["no_backup"]++;return picks}
++ // Prefer current DNS order. Skip cooling IPs when alternatives exist.
++ live:=make([]netip.Addr,0,len(picks))
++ for _,a:=range picks{if !now.Before(g.table[a].until){live=append(live,a)}}
++ if len(live)==0{return picks[:1]}
++ if live[0]!=picks[0]{g.count["diverted"]++}
++ if len(live)>2{live=live[:2]}
++ return live
++}
++func(g *router9)record(a netip.Addr,err error,now time.Time,active bool){
++ g.Lock();defer g.Unlock()
++ e:=g.table[a]
++ if err==nil{
++  g.count["connected"]++
++  e.streak=0;e.ok=now;e.until=time.Time{}
++ }else{
++  g.count["errors"]++
++  var ne net.Error
++  if errors.Is(err,context.DeadlineExceeded)||(errors.As(err,&ne)&&ne.Timeout()){
++   g.count["timeouts"]++
++   if active&&!now.Before(e.until){
++    e.streak++
++    if e.streak>=2{e.until=now.Add(30*time.Second);e.streak=0;g.count["cooldowns"]++}
++   }
++  }
++ }
++ if _,ok:=g.table[a];ok||len(g.table)<16{g.table[a]=e}
++}
++type connect9 func(context.Context,netip.Addr)(net.Conn,error)
++func(g *router9)run(ctx context.Context,ips []netip.Addr,o options,f connect9)(net.Conn,error,int){
++ if err:=ctx.Err();err!=nil{return nil,err,0}
++ picks:=g.plan(time.Now(),ips,o)
++ if len(picks)>1{
++  if end,ok:=ctx.Deadline();ok&&time.Until(end)<2500*time.Millisecond{
++   picks=picks[:1]
++  }else{
++   select{
++   case g.slots<-struct{}{}:
++    defer func(){<-g.slots}()
++    var cancel context.CancelFunc
++    ctx,cancel=context.WithTimeout(ctx,5*time.Second);defer cancel()
++   default:g.inc("busy");picks=picks[:1]
++   }
++  }
++ }
++ var prev error
++ for i,a:=range picks{
++  if err:=ctx.Err();err!=nil{return nil,err,i}
++  c:=ctx
++  cancel:=func(){}
++  if i==0&&len(picks)>1{c,cancel=context.WithTimeout(ctx,1500*time.Millisecond)}
++  if i>0{g.inc("retries")}
++  conn,err:=f(c,a)
++  cancel()
++  if err!=nil&&conn!=nil{conn.Close();conn=nil}
++  if ctx.Err()!=nil||errors.Is(err,context.Canceled){
++   if conn!=nil{conn.Close()}
++   if ctx.Err()!=nil{err=ctx.Err()}
++   g.inc("aborted")
++   return nil,err,i+1
++  }
++  g.record(a,err,time.Now(),o.entryMode==2)
++  if err==nil{
++   if i>0{g.inc("rescued")}
++   return conn,nil,i+1
++  }
++  prev=err
++ }
++ return nil,prev,len(picks)
++}
++func Dial9(ctx context.Context,addr string,ips []netip.Addr,f connect9)(net.Conn,error){
++ t:=ctx.Value(key{}).(*ticket)
++ start:=time.Now()
++ c,err,n:=front9.run(ctx,ips,settings,f)
++ phase:="FIRST"
++ if n>1{phase="RETRY"}
++ if err!=nil{
++  phase="FAILED"
++  if errors.Is(err,context.DeadlineExceeded){phase="TIMEOUT"}
++  if errors.Is(err,context.Canceled){phase="CANCEL"}
++ }
++ publish(t,phase,start.Sub(t.begin),time.Since(start),n)
++ return c,err
++}
++func Stats9()string{
++ g:=front9;g.Lock();defer g.Unlock()
++ m:=map[string]uint64{"mode":uint64(settings.entryMode),"cooling":0,"spare":0}
++ if settings.spare.IsValid(){m["spare"]=1}
++ for _,e:=range g.table{if time.Now().Before(e.until){m["cooling"]++}}
++ for k,v:=range g.count{m[k]=v}
++ b,_:=json.Marshal(m);return string(b)
++}
+diff --git a/internal/paxentry/lab9_test.go b/internal/paxentry/lab9_test.go
+new file mode 100644
+index 0000000..21551f2
+--- /dev/null
++++ b/internal/paxentry/lab9_test.go
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "errors"
++ "net"
++ "net/netip"
++ "testing"
++ "time"
++ "sync"
++)
++func TestPax9Gate(t *testing.T){
++ a:=netip.MustParseAddr("1.1.1.1")
++ ctx:=context.WithValue(context.Background(),key{},&ticket{addr:"test:1"})
++ ips:=[]netip.Addr{a}
++ if !eligible9(ctx,"test:1",ips,2)||eligible9(ctx,"test:1",ips,0)||eligible9(ctx,"test:2",ips,2)||eligible9(WithCheck(ctx),"test:1",ips,2)||eligible9(ctx,"test:1",append(ips,netip.MustParseAddr("198.18.0.2")),2){t.Fatal("wrong scope")}
++ for _,s:=range []string{"entry-mode=3","entry-spare=10.1.1.1","entry-spare=::1","entry-mode=1\nentry-mode=2"}{
++  if _,ok:=parseOptions(s);ok{t.Fatal("accepted",s)}
++ }
++}
++func TestPax9Retry(t *testing.T){
++ g:=newRouter9()
++ o,ok:=parseOptions("entry-mode=2\nentry-spare=8.8.8.8");if !ok{t.Fatal("config")}
++ a:=netip.MustParseAddr("1.1.1.1");ips:=[]netip.Addr{a}
++ f:=func(c context.Context,p netip.Addr)(net.Conn,error){
++  if p==a{
++   if d,ok:=c.Deadline();!ok||time.Until(d)>1500*time.Millisecond{t.Fatal("budget")}
++   return nil,context.DeadlineExceeded
++  }
++  if p!=o.spare{t.Fatal("candidate")}
++  x,y:=net.Pipe();y.Close();return x,nil
++ }
++ for _,want:=range []int{2,2,1}{
++  c,e,n:=g.run(context.Background(),ips,o,f)
++  if e!=nil||n!=want{t.Fatal(n,e)};c.Close()
++ }
++ if g.count["rescued"]!=2||g.count["diverted"]!=1||g.plan(time.Now().Add(31*time.Second),ips,o)[0]!=a{t.Fatal("recovery")}
++}
++func TestPax9History(t *testing.T){
++ g:=newRouter9();o:=options{entryMode:2};now:=time.Now()
++ a,b:=netip.MustParseAddr("1.1.1.1"),netip.MustParseAddr("8.8.8.8")
++ g.plan(now,[]netip.Addr{b},o);g.record(b,nil,now,true)
++ if len(g.plan(now,[]netip.Addr{a},o))!=2{t.Fatal("singleton")}
++ g.record(b,nil,now.Add(80*time.Second),true)
++ if len(g.plan(now.Add(91*time.Second),[]netip.Addr{a},o))!=1{t.Fatal("stale")}
++}
++func TestPax9AbortAndLimit(t *testing.T){
++ g:=newRouter9();o:=options{entryMode:2}
++ ips:=[]netip.Addr{netip.MustParseAddr("1.1.1.1"),netip.MustParseAddr("8.8.8.8")}
++ ctx,cancel:=context.WithCancel(context.Background())
++ f:=func(context.Context,netip.Addr)(net.Conn,error){cancel();return nil,errors.New("closed")}
++ if _,e,n:=g.run(ctx,ips,o,f);e!=context.Canceled||n!=1{t.Fatal("cancel")}
++ g.slots<-struct{}{};g.slots<-struct{}{}
++ if _,_,n:=g.run(context.Background(),ips,o,f);n!=1{t.Fatal("limit")}
++ <-g.slots;<-g.slots
++ var wg sync.WaitGroup
++ for i:=0;i<50;i++{wg.Add(1);go func(){defer wg.Done();g.run(context.Background(),ips,o,f)}()}
++ wg.Wait()
++ if g.count["cooldowns"]>0||len(g.slots)!=0{t.Fatal("refusal penalty or leak")}
++}
 diff --git a/internal/paxentry/pace_test.go b/internal/paxentry/pace_test.go
 new file mode 100644
 index 0000000..015f478
@@ -1179,10 +1414,10 @@ index 0000000..015f478
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..461720f
+index 0000000..6952d7c
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,259 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1192,6 +1427,7 @@ index 0000000..461720f
 + "errors"
 + "fmt"
 + "net"
++ "net/netip"
 + "runtime/metrics"
 + "strconv"
 + "strings"
@@ -1201,6 +1437,8 @@ index 0000000..461720f
 +
 +// Immutable startup options. There is no dynamic controller or background sampler.
 +type options struct {
++ entryMode int
++ spare netip.Addr
 + limit int
 + stagger time.Duration
 + coalesce,fair,manual,shareAuto bool
@@ -1218,9 +1456,16 @@ index 0000000..461720f
 +  key,value=strings.TrimSpace(key),strings.TrimSpace(value)
 +  if !ok||seen[key]{return defaults(),false}
 +  seen[key]=true
++  if key=="entry-spare"{
++   ip,e:=netip.ParseAddr(value)
++   if e!=nil||!Public(ip){return defaults(),false}
++   o.spare=ip
++   continue
++  }
 +  n,err:=strconv.Atoi(value)
 +  if err!=nil{return defaults(),false}
 +  switch key{
++  case "entry-mode":if n<0||n>2{return defaults(),false};o.entryMode=n
 +  case "manual-gate":if n<0||n>1{return defaults(),false};o.manual=n==1
 +  case "share-auto":if n<0||n>1{return defaults(),false};o.shareAuto=n==1
 +  case "refresh-gap-ms":if n<0||n>2000{return defaults(),false};o.refreshGap=time.Duration(n)*time.Millisecond
