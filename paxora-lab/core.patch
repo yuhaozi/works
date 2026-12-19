@@ -121,7 +121,7 @@ index eed45e0..50738f3 100644
  	}
  
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..cd545f3 100644
+index 822a00d..ece421b 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
 @@ -1,9 +1,11 @@
@@ -136,7 +136,13 @@ index 822a00d..cd545f3 100644
  	"time"
  
  	"github.com/metacubex/mihomo/common/atomic"
-@@ -32,25 +34,28 @@ type HealthCheck struct {
+@@ -27,30 +29,34 @@ type extraOption struct {
+ }
+ 
+ type HealthCheck struct {
++ recovery10 paxentry.Recovery10
+ 	ctx            context.Context
+ 	ctxCancel      context.CancelFunc
  	url            string
  	extra          map[string]*extraOption
  	mu             sync.Mutex
@@ -169,7 +175,7 @@ index 822a00d..cd545f3 100644
  			} else {
  				log.Debugln("Skip once health check because we are lazy")
  			}
-@@ -62,7 +67,9 @@ func (hc *HealthCheck) process() {
+@@ -62,7 +68,10 @@ func (hc *HealthCheck) process() {
  }
  
  func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
@@ -177,10 +183,11 @@ index 822a00d..cd545f3 100644
 +	hc.proxyMu.Lock();defer hc.proxyMu.Unlock()
 + hc.proxies = proxies
 +	hc.policy.Reset()
++ hc.recovery10.Reset()
  }
  
  func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
-@@ -120,12 +127,23 @@ func (hc *HealthCheck) touch() {
+@@ -120,12 +129,37 @@ func (hc *HealthCheck) touch() {
  	hc.lastTouch.Store(time.Now())
  }
  
@@ -189,6 +196,20 @@ index 822a00d..cd545f3 100644
 +func (hc *HealthCheck) check() { hc.checkSource(paxentry.Other) }
 +func (hc *HealthCheck) checkAuto() { hc.checkSource(paxentry.Periodic) }
 +func (hc *HealthCheck) checkSource(src paxentry.Source) {
++    if src==paxentry.Recovery&&paxentry.Enabled10()&&hc.url!=""{
++      hc.proxyMu.RLock()
++      eligible,alive:=len(hc.proxies)>0,false
++      for _,p:=range hc.proxies{
++       if p.Type()!=C.Shadowsocks||!paxentry.Matches(p.Addr()){eligible=false;break}
++       if p.AliveForTestUrl(hc.url){alive=true}
++      }
++      if eligible{
++       done,run:=hc.recovery10.Begin(time.Now(),alive)
++       hc.proxyMu.RUnlock()
++       if !run{return}
++       defer done()
++      }else{hc.proxyMu.RUnlock()}
++    }
 +    periodic:=src==paxentry.Periodic
 +    // With backoff enabled, serialize mode selection and cached singleDo
 +    // results. A forced check must not reuse a periodic batch that could
@@ -207,7 +228,7 @@ index 822a00d..cd545f3 100644
  		id := utils.NewUUIDV4().String()
  		log.Debugln("Start New Health Checking {%s}", id)
  		b := new(errgroup.Group)
-@@ -133,21 +151,26 @@ func (hc *HealthCheck) check() {
+@@ -133,21 +167,26 @@ func (hc *HealthCheck) check() {
  
  		// execute default health check
  		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
@@ -239,7 +260,7 @@ index 822a00d..cd545f3 100644
  	url = strings.TrimSpace(url)
  	if len(url) == 0 {
  		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
-@@ -168,7 +191,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -168,7 +207,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  		}
  	}
  
@@ -248,7 +269,7 @@ index 822a00d..cd545f3 100644
  		// skip proxies that do not require health check
  		if filterReg != nil {
  			if match, _ := filterReg.MatchString(proxy.Name()); !match {
-@@ -178,10 +201,32 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -178,10 +217,32 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
@@ -285,7 +306,7 @@ index 822a00d..cd545f3 100644
  			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
  			return nil
  		})
-@@ -190,6 +235,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -190,6 +251,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  func (hc *HealthCheck) close() {
  	hc.ctxCancel()
@@ -293,7 +314,7 @@ index 822a00d..cd545f3 100644
  }
  
  func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {
-@@ -212,6 +258,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+@@ -212,6 +274,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
  		interval:       time.Duration(interval) * time.Second,
  		lazy:           lazy,
  		expectedStatus: expectedStatus,
@@ -304,10 +325,10 @@ index 822a00d..cd545f3 100644
  }
 diff --git a/adapter/provider/pax_health_test.go b/adapter/provider/pax_health_test.go
 new file mode 100644
-index 0000000..94f97f8
+index 0000000..db69253
 --- /dev/null
 +++ b/adapter/provider/pax_health_test.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,147 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package provider
 +import(
@@ -439,6 +460,22 @@ index 0000000..94f97f8
 + if err:=json.Unmarshal([]byte(paxentry.PolicyStats()),&policy);err!=nil||policy.Skipped!=1{t.Fatal(paxentry.PolicyStats(),err)}
 + t.Log("periodic cooldown skip, immediate manual bypass and successful recovery passed",paxentry.PolicyStats())
 +}
++
++func TestPax10Batch(t *testing.T){
++ if os.Getenv("PAX_PATH_TEST")!="batch10"{t.Skip("fixture")}
++ if !paxentry.Enabled10(){t.Fatal("missing opt-in")}
++ f:=&fixture{};ps:=make([]C.Proxy,141)
++ for i:=range ps{ps[i]=f}
++ h:=NewHealthCheck(ps,"https://fixture.invalid",500,60,false,nil);defer h.close()
++ for i:=0;i<4;i++{h.checkSource(paxentry.Recovery)}
++ if f.calls.Load()!=141||f.peak.Load()>4{t.Fatal("batch",f.calls.Load(),f.peak.Load())}
++ t.Log("Lab10 four recovery requests",f.calls.Load(),"checks",paxentry.Stats10())
++ h.singleDo.Reset()
++ h.checkSource(paxentry.ProviderAPI)
++ if f.calls.Load()!=282{t.Fatal("manual blocked")}
++ h.setProxies(ps);h.singleDo.Reset();h.checkSource(paxentry.Recovery)
++ if f.calls.Load()!=423{t.Fatal("refresh blocked")}
++}
 diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
 index fa7d56b..39d9696 100644
 --- a/adapter/provider/provider.go
@@ -478,7 +515,7 @@ index fa7d56b..39d9696 100644
  }
  
 diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
-index 6a05c8b..0f88d6e 100644
+index 6a05c8b..a0a0728 100644
 --- a/component/dialer/dialer.go
 +++ b/component/dialer/dialer.go
 @@ -1,6 +1,7 @@
@@ -489,7 +526,7 @@ index 6a05c8b..0f88d6e 100644
  	"context"
  	"errors"
  	"fmt"
-@@ -50,12 +51,25 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+@@ -50,12 +51,26 @@ func DialContext(ctx context.Context, network, address string, options ...Option
  		network = fmt.Sprintf("%s%d", network, opt.network)
  	}
  
@@ -505,6 +542,7 @@ index 6a05c8b..0f88d6e 100644
 +  paxentry.ResolutionError(ctx,address)
 +  return nil,err
 + }
++ if (network=="tcp"||network=="tcp4")&&paxentry.CheckTarget10(ctx,address,ips){ctx=paxentry.Mark10(ctx,ips[0])}
 + if (network=="tcp" || network=="tcp4") && !opt.tfo && !opt.mpTcp && paxentry.CanRoute9(ctx,address,ips) {
 +  return paxentry.Dial9(ctx,address,ips,func(c context.Context, ip netip.Addr)(net.Conn,error){
 +   return dialContext(c,network,ip,port,opt)
@@ -520,13 +558,13 @@ index 6a05c8b..0f88d6e 100644
  
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
-@@ -137,7 +151,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
+@@ -137,7 +152,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
  	return lc, address, nil
  }
  
 -func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
 +func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (tcpConn net.Conn, tcpErr error) {
-+ if strings.HasPrefix(network,"tcp")&&paxentry.IsCheck(ctx){start:=time.Now();defer func(){paxentry.EndStage(start,paxentry.TCP,tcpErr)}()}
++ if strings.HasPrefix(network,"tcp")&&paxentry.IsCheck(ctx){original:=destination;start:=time.Now();defer func(){paxentry.EndStage(start,paxentry.TCP,tcpErr);if tcpErr==nil&&tcpConn!=nil{paxentry.Learn10(ctx,original)}}()}
  	var address string
  	destination, port = resolver.LookupIP4P(destination, port)
  	address = net.JoinHostPort(destination.String(), port)
@@ -544,7 +582,7 @@ index c060cc8..35ea32d 100644
  }
  
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
-index e8623b5..d62e69f 100644
+index e8623b5..4b0c676 100644
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
 @@ -1,6 +1,7 @@
@@ -555,7 +593,7 @@ index e8623b5..d62e69f 100644
  	"context"
  	"fmt"
  	"strconv"
-@@ -67,6 +68,15 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
+@@ -67,6 +68,16 @@ func getProxies(w http.ResponseWriter, r *http.Request) {
  }
  
  func getProxy(w http.ResponseWriter, r *http.Request) {
@@ -563,6 +601,7 @@ index e8623b5..d62e69f 100644
 +  w.Header().Set("X-Entry-Stats",paxentry.Stats())
 +  w.Header().Set("X-Entry-Stats-V2",paxentry.StatsV2())
 +  w.Header().Set("X-Entry-Lab7",paxentry.Stats7())
++  w.Header().Set("X-Entry-Lab10",paxentry.Stats10())
 +  w.Header().Set("X-Entry-Lab9",paxentry.Stats9())
 +  w.Header().Set("X-Entry-Policy",paxentry.PolicyStats())
 +  w.Header().Set("X-Entry-Probe",paxentry.Trace(r.URL.Query().Get("probe")))
@@ -571,7 +610,7 @@ index e8623b5..d62e69f 100644
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  	render.JSON(w, r, proxy)
  }
-@@ -122,10 +132,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+@@ -122,10 +133,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
  
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
  
@@ -812,6 +851,155 @@ index 0000000..7d0f699
 + }
 +}
 +func(g *fairGate)release(){g.mu.Lock();g.used--;g.dispatch();g.mu.Unlock()}
+diff --git a/internal/paxentry/lab10.go b/internal/paxentry/lab10.go
+new file mode 100644
+index 0000000..8e5807f
+--- /dev/null
++++ b/internal/paxentry/lab10.go
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++
++import (
++ "context"
++ "encoding/json"
++ "net/netip"
++ "sync"
++ "time"
++)
++
++func Enabled10()bool{return settings.lab10&&settings.entryMode==2&&hostDigest!=""}
++
++// One gate per HealthCheck object. No sleeping workers or postponed full sweeps.
++// Only a completed run may suppress another. Reset on provider replacement.
++type Recovery10 struct{
++ mu sync.Mutex
++ last time.Time
++ gen uint64
++}
++func(r *Recovery10)Reset(){r.mu.Lock();r.gen++;r.last=time.Time{};r.mu.Unlock()}
++func(r *Recovery10)Begin(now time.Time,alive bool)(func(),bool){
++ r.mu.Lock();defer r.mu.Unlock()
++ gen:=r.gen
++ gap:=120*time.Second
++ if !alive{gap=15*time.Second}
++ front9.inc("recovery_seen")
++ if !r.last.IsZero()&&now.Sub(r.last)<gap{
++  front9.inc("recovery_merged")
++  return nil,false
++ }
++ return func(){
++  r.mu.Lock();defer r.mu.Unlock()
++  if gen==r.gen{r.last=time.Now()}
++  front9.inc("recovery_done")
++ },true
++}
++
++// Use only already successful, matched health-check TCP dials.
++// A resolver result here has no associated TTL. Keep the Lab9 90s bound.
++func CheckTarget10(ctx context.Context,addr string,ips []netip.Addr)bool{
++ return Enabled10()&&IsCheck(ctx)&&len(ips)==1&&Public(ips[0])&&Matches(addr)
++}
++type learnKey10 struct{}
++func Mark10(ctx context.Context,a netip.Addr)context.Context{return context.WithValue(ctx,learnKey10{},a)}
++func Learn10(ctx context.Context,a netip.Addr){
++ if ip,ok:=ctx.Value(learnKey10{}).(netip.Addr);ok&&a==ip&&Public(a){
++  front9.learn10(a,time.Now())
++ }
++}
++func(g *router9)learn10(a netip.Addr,now time.Time){
++ g.Lock();defer g.Unlock()
++ e,ok:=g.table[a];if !ok&&len(g.table)>=16{return}
++ e.seen=now;e.ok=now;g.table[a]=e;g.count["check_samples"]++
++}
++type port10 struct{
++ until,last time.Time
++ streak,level int
++ ok,failed uint64
++ id uint64
++}
++func(g *router9)cooling10(a netip.Addr,port uint16,now time.Time)bool{
++ if port==0{return now.Before(g.table[a].until)}
++ return now.Before(g.ports[netip.AddrPortFrom(a,port)].until)
++}
++// Called with router lock held. No IPs, hostnames or port values are exported.
++func(g *router9)result10(ip netip.Addr,port uint16,ok,timeout bool,now time.Time){
++ if port==0{return}
++ k:=netip.AddrPortFrom(ip,port)
++ p,found:=g.ports[k]
++ if !found{
++  if len(g.ports)>=512{
++   var victim netip.AddrPort
++   var oldest time.Time
++   for a,e:=range g.ports{if oldest.IsZero()||e.last.Before(oldest){victim=a;oldest=e.last}}
++   delete(g.ports,victim);g.count["evictions"]++
++  }
++  g.nextID++;p.id=g.nextID
++ }
++ if now.Sub(p.last)>10*time.Minute{p.level=0;p.streak=0}
++ p.last=now
++ if ok{
++  p.ok++;p.streak=0;p.level=0;p.until=time.Time{}
++ }else{
++  p.failed++
++  if timeout{p.streak++}else{p.streak=0}
++  if p.streak>=2&&!now.Before(p.until){
++   gap:=30*time.Second<<p.level
++   if gap>300*time.Second{gap=300*time.Second}
++   if p.level<4{p.level++}
++   p.until=now.Add(gap);p.streak=0;g.count["cooldowns"]++
++  }
++ }
++ g.ports[k]=p
++}
++func Stats10()string{
++ g:=front9;g.Lock();defer g.Unlock()
++ m:=map[string]uint64{"enabled":0,"pairs":uint64(len(g.ports))}
++ if Enabled10(){m["enabled"]=1}
++ for _,s:=range []string{"recovery_seen","recovery_merged","recovery_done","check_samples","aborted_deadline","aborted_cancel","evictions","deadline_short","no_live_backup"}{m[s]=g.count[s]}
++ var worst port10
++ for _,p:=range g.ports{if p.failed>worst.failed||(p.failed==worst.failed&&p.id<worst.id){worst=p}}
++ m["worst_id"]=worst.id;m["worst_ok"]=worst.ok;m["worst_errors"]=worst.failed
++ b,_:=json.Marshal(m);return string(b)
++}
+diff --git a/internal/paxentry/lab10_test.go b/internal/paxentry/lab10_test.go
+new file mode 100644
+index 0000000..69a1a93
+--- /dev/null
++++ b/internal/paxentry/lab10_test.go
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import("testing";"time";"context";"net/netip";"sync")
++func TestPax10Gate(t *testing.T){
++ var r Recovery10
++ d,_:=r.Begin(time.Now(),true);d()
++ if _,ok:=r.Begin(time.Now().Add(119*time.Second),true);ok{t.Fatal("early")}
++ if _,ok:=r.Begin(time.Now().Add(16*time.Second),false);!ok{t.Fatal("emergency")}
++ if _,ok:=r.Begin(time.Now().Add(121*time.Second),true);!ok{t.Fatal("stuck")}
++ r.Reset();d()
++ if _,ok:=r.Begin(time.Now(),true);!ok{t.Fatal("old generation")}
++ for _,s:=range []string{"lab10=2","lab10=1\nlab10=0"}{if _,ok:=parseOptions(s);ok{t.Fatal("invalid setting")}}
++}
++func TestPax10Isolation(t *testing.T){
++ g:=newRouter9();now:=time.Now()
++ a,b:=netip.MustParseAddr("1.1.1.1"),netip.MustParseAddr("8.8.8.8")
++ ips:=[]netip.Addr{a};o:=options{entryMode:2,lab10:true}
++ g.learn10(b,now)
++ if len(g.planPort(now,ips,o,12))!=2||len(g.planPort(now.Add(91*time.Second),ips,o,12))!=1{t.Fatal("history")}
++ o.spare=b
++ for _,v:=range []int{30,60,120,240,300,300}{
++  for j:=0;j<2;j++{g.recordPort(a,context.DeadlineExceeded,now,true,12)}
++  if g.planPort(now,ips,o,12)[0]!=b||g.planPort(now,ips,o,13)[0]!=a{t.Fatal("port isolation")}
++  now=now.Add(time.Duration(v)*time.Second)
++  if !g.cooling10(a,12,now.Add(-time.Second))||g.cooling10(a,12,now){t.Fatal("duration",v)}
++ }
++ g.recordPort(a,nil,now,true,12)
++ if g.ports[netip.AddrPortFrom(a,12)].level!=0{t.Fatal("success reset")}
++ var wg sync.WaitGroup
++ for i:=1;i<=600;i++{wg.Add(1);go func(p uint16){defer wg.Done();g.recordPort(a,nil,now,true,p);g.planPort(now,ips,o,p)}(uint16(i))}
++ wg.Wait();if len(g.ports)!=512{t.Fatal("unbounded")}
++}
 diff --git a/internal/paxentry/lab7.go b/internal/paxentry/lab7.go
 new file mode 100644
 index 0000000..dea66e9
@@ -1025,10 +1213,10 @@ index 0000000..e0d56af
 +}
 diff --git a/internal/paxentry/lab9.go b/internal/paxentry/lab9.go
 new file mode 100644
-index 0000000..0491a62
+index 0000000..8a0310a
 --- /dev/null
 +++ b/internal/paxentry/lab9.go
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,176 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1039,6 +1227,7 @@ index 0000000..0491a62
 + "net"
 + "net/netip"
 + "sync"
++ "strconv"
 + "time"
 +)
 +
@@ -1050,12 +1239,14 @@ index 0000000..0491a62
 +}
 +type router9 struct {
 + sync.Mutex
++ ports map[netip.AddrPort]port10
++ nextID uint64
 + table map[netip.Addr]endpoint9
 + count map[string]uint64
 + slots chan struct{}
 +}
 +func newRouter9()*router9{
-+ return &router9{table:make(map[netip.Addr]endpoint9),count:make(map[string]uint64),slots:make(chan struct{},2)}
++ return &router9{ports:make(map[netip.AddrPort]port10),table:make(map[netip.Addr]endpoint9),count:make(map[string]uint64),slots:make(chan struct{},2)}
 +}
 +var front9=newRouter9()
 +func eligible9(ctx context.Context,addr string,ips []netip.Addr,mode int)bool{
@@ -1067,7 +1258,8 @@ index 0000000..0491a62
 + return eligible9(ctx,addr,ips,settings.entryMode)
 +}
 +func(g *router9)inc(k string){g.Lock();g.count[k]++;g.Unlock()}
-+func(g *router9)plan(now time.Time,ips []netip.Addr,o options)[]netip.Addr{
++func(g *router9)plan(now time.Time,ips []netip.Addr,o options)[]netip.Addr{return g.planPort(now,ips,o,0)}
++func(g *router9)planPort(now time.Time,ips []netip.Addr,o options,port uint16)[]netip.Addr{
 + g.Lock();defer g.Unlock()
 + g.count["requests"]++
 + picks:=make([]netip.Addr,0,10)
@@ -1087,7 +1279,7 @@ index 0000000..0491a62
 + var recent netip.Addr
 + var last time.Time
 + for a,e:=range g.table{
-+  if now.Sub(e.seen)>90*time.Second||now.Sub(e.ok)>90*time.Second||now.Before(e.until){continue}
++  if now.Sub(e.seen)>90*time.Second||now.Sub(e.ok)>90*time.Second||g.cooling10(a,port,now){continue}
 +  found:=false
 +  for _,p:=range picks{if p==a{found=true;break}}
 +  if !found&&e.ok.After(last){recent=a;last=e.ok}
@@ -1096,15 +1288,18 @@ index 0000000..0491a62
 + if len(picks)<2{g.count["no_backup"]++;return picks}
 + // Prefer current DNS order. Skip cooling IPs when alternatives exist.
 + live:=make([]netip.Addr,0,len(picks))
-+ for _,a:=range picks{if !now.Before(g.table[a].until){live=append(live,a)}}
++ for _,a:=range picks{if !g.cooling10(a,port,now){live=append(live,a)}}
++ if port!=0&&len(live)<2{g.count["no_live_backup"]++}
 + if len(live)==0{return picks[:1]}
 + if live[0]!=picks[0]{g.count["diverted"]++}
 + if len(live)>2{live=live[:2]}
 + return live
 +}
-+func(g *router9)record(a netip.Addr,err error,now time.Time,active bool){
++func(g *router9)record(a netip.Addr,err error,now time.Time,active bool){g.recordPort(a,err,now,active,0)}
++func(g *router9)recordPort(a netip.Addr,err error,now time.Time,active bool,port uint16){
 + g.Lock();defer g.Unlock()
 + e:=g.table[a]
++ timedOut:=false
 + if err==nil{
 +  g.count["connected"]++
 +  e.streak=0;e.ok=now;e.until=time.Time{}
@@ -1113,20 +1308,29 @@ index 0000000..0491a62
 +  var ne net.Error
 +  if errors.Is(err,context.DeadlineExceeded)||(errors.As(err,&ne)&&ne.Timeout()){
 +   g.count["timeouts"]++
-+   if active&&!now.Before(e.until){
++   timedOut=true
++   if port==0&&active&&!now.Before(e.until){
 +    e.streak++
 +    if e.streak>=2{e.until=now.Add(30*time.Second);e.streak=0;g.count["cooldowns"]++}
 +   }
 +  }
 + }
++ g.result10(a,port,err==nil,timedOut,now)
 + if _,ok:=g.table[a];ok||len(g.table)<16{g.table[a]=e}
 +}
 +type connect9 func(context.Context,netip.Addr)(net.Conn,error)
 +func(g *router9)run(ctx context.Context,ips []netip.Addr,o options,f connect9)(net.Conn,error,int){
 + if err:=ctx.Err();err!=nil{return nil,err,0}
-+ picks:=g.plan(time.Now(),ips,o)
++ var port uint16
++ if o.lab10&&o.entryMode==2{
++  if t,_:=ctx.Value(key{}).(*ticket);t!=nil{
++   _,s,_:=net.SplitHostPort(t.addr);n,_:=strconv.ParseUint(s,10,16);port=uint16(n)
++  }
++ }
++ picks:=g.planPort(time.Now(),ips,o,port)
 + if len(picks)>1{
 +  if end,ok:=ctx.Deadline();ok&&time.Until(end)<2500*time.Millisecond{
++   if port!=0{g.inc("deadline_short")}
 +   picks=picks[:1]
 +  }else{
 +   select{
@@ -1151,10 +1355,13 @@ index 0000000..0491a62
 +  if ctx.Err()!=nil||errors.Is(err,context.Canceled){
 +   if conn!=nil{conn.Close()}
 +   if ctx.Err()!=nil{err=ctx.Err()}
++   if port!=0{
++    if errors.Is(err,context.DeadlineExceeded){g.inc("aborted_deadline")}else{g.inc("aborted_cancel")}
++   }
 +   g.inc("aborted")
 +   return nil,err,i+1
 +  }
-+  g.record(a,err,time.Now(),o.entryMode==2)
++  g.recordPort(a,err,time.Now(),o.entryMode==2,port)
 +  if err==nil{
 +   if i>0{g.inc("rescued")}
 +   return conn,nil,i+1
@@ -1182,6 +1389,7 @@ index 0000000..0491a62
 + m:=map[string]uint64{"mode":uint64(settings.entryMode),"cooling":0,"spare":0}
 + if settings.spare.IsValid(){m["spare"]=1}
 + for _,e:=range g.table{if time.Now().Before(e.until){m["cooling"]++}}
++ for _,p:=range g.ports{if time.Now().Before(p.until){m["cooling"]++}}
 + for k,v:=range g.count{m[k]=v}
 + b,_:=json.Marshal(m);return string(b)
 +}
@@ -1414,10 +1622,10 @@ index 0000000..015f478
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..6952d7c
+index 0000000..691efeb
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,261 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1437,6 +1645,7 @@ index 0000000..6952d7c
 +
 +// Immutable startup options. There is no dynamic controller or background sampler.
 +type options struct {
++ lab10 bool
 + entryMode int
 + spare netip.Addr
 + limit int
@@ -1465,6 +1674,7 @@ index 0000000..6952d7c
 +  n,err:=strconv.Atoi(value)
 +  if err!=nil{return defaults(),false}
 +  switch key{
++  case "lab10":if n<0||n>1{return defaults(),false};o.lab10=n==1
 +  case "entry-mode":if n<0||n>2{return defaults(),false};o.entryMode=n
 +  case "manual-gate":if n<0||n>1{return defaults(),false};o.manual=n==1
 +  case "share-auto":if n<0||n>1{return defaults(),false};o.shareAuto=n==1

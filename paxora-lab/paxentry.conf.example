@@ -5,3 +5,4 @@ fair-queue=1
 backoff-max-ms=0
 queue-warn-ms=5000
 entry-mode=2
+lab10=1

@@ -1,3 +1,21 @@
+# Mihomo v1.19.35-entry-lab10
+
+Lab9 commit 3d94a2f80f42d1fe830136e325e801fe09c0065a, same upstream.
+The 100-byte Lab9 C policy keeps the Lab9 path. Add lab10=1 to opt in.
+Only recovery calls on homogeneous, matched SS providers with a default URL
+are gated. Existing concurrent coalescing remains. Suppress duplicate requests
+for 120s after completion (15s if no alive node). No delayed worker.
+Provider replacement clears suppression. Manual, periodic and refresh paths stay intact.
+A skipped request can delay awareness of topology changes.
+New mode learns recent public IPv4 results from already successful single-address
+matched health check dials too. No extra DNS, no TTL exposed, same 90s expiry.
+A check on a different port is a candidate source, not proof of service.
+Only foreground timeouts penalize the same IP and port, twice to start,
+30/60/120/240/300s reset by success or 10min idle. Table capped at 512.
+Stats10 reports anonymous counters and the pair with most lifetime errors.
+No automatic group changes. No replay of application payloads. No service guarantees.
+
+## Previous Lab9 notes (cross-port cooling applies only in baseline)
 # Mihomo v1.19.35-entry-lab9
 
 Based on Lab7 d0d2f51d3ae451535eba8cf28bb93c280e32a69d. Baseline retains Lab7 behavior.

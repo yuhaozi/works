@@ -48,10 +48,12 @@ printf 'concurrency=99\n' > "$tmp/paxentry.conf"
 PAX_PATH_TEST=on PAX_EXPECT_CONFIG=invalid "$tmp/sstest" -test.run '^TestPaxChecks$' -test.timeout=15s -test.v
 printf 'concurrency=4\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=10\n' > "$tmp/paxentry.conf"
 PAX_PATH_TEST=policy "$tmp/sstest" -test.run '^TestPaxProviderPolicy$' -test.timeout=15s -test.v
+cp "$ROOT/paxentry.conf.example" "$tmp/paxentry.conf"
+PAX_PATH_TEST=batch10 "$tmp/sstest" -test.run '^TestPax10Batch$' -test.timeout=30s -test.v
 rm "$tmp/paxentry.conf"
 go mod verify
 mkdir -p "$ROOT/out"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab9' -o "$ROOT/out/mihomo" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags with_gvisor -trimpath -ldflags '-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.35-entry-lab10' -o "$ROOT/out/mihomo" .
 go version -m "$ROOT/out/mihomo"
 cd "$ROOT/out"
 if [[ "$(uname -sm)" == "Linux aarch64" ]]; then
@@ -164,7 +166,7 @@ from contextlib import ExitStack
 def pipe_case(binary, root):
     binary = str(pathlib.Path(binary).resolve())
     version = subprocess.check_output([binary,"-v"],timeout=8)
-    if b"v1.19.35-entry-lab9 linux arm64" not in version: raise RuntimeError("wrong release")
+    if b"v1.19.35-entry-lab10 linux arm64" not in version: raise RuntimeError("wrong release")
     plain = root/"check"
     plain.mkdir()
     (plain/"config.yaml").write_text('mode: rule\nrules: ["MATCH,DIRECT"]\ndns: {enable: false}\n')
@@ -216,7 +218,7 @@ def pipe_case(binary, root):
             raise RuntimeError(name+" listener unavailable")
         shutil.copy2(binary,root/"mihomo")
         (root/"paxentry.sha256").write_text(hashlib.sha256(local.encode()).hexdigest()+"\n")
-        (root/"paxentry.conf").write_text("entry-mode=2\nmanual-gate=1\nconcurrency=4\nstagger-ms=25\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=50\n")
+        (root/"paxentry.conf").write_text("lab10=1\nentry-mode=2\nmanual-gate=1\nconcurrency=4\nstagger-ms=25\ncoalesce=1\nfair-queue=1\nbackoff-max-ms=4000\nqueue-warn-ms=50\n")
         server=start("server",{"listeners":[{"name":"trial","type":"shadowsocks","listen":local,"port":ss,
                  "cipher":"aes-128-gcm","password":cred,"udp":False}],"rules":["MATCH,DIRECT"]},ss)
         client=start("client",{"mixed-port":mixed,"external-controller":f"{local}:{ctl}","secret":secret,
@@ -265,6 +267,7 @@ def pipe_case(binary, root):
         r=api("/proxies/DIRECT?entry-stats=1")
         lab=json.loads(r.getheader("X-Entry-Lab7"))
         if json.loads(r.getheader("X-Entry-Lab9"))["mode"]!=2: raise RuntimeError("Lab9 activation")
+        if json.loads(r.getheader("X-Entry-Lab10"))["enabled"]!=1: raise RuntimeError("Lab10 activation")
         print("Lab7 encrypted fixture",lab)
         if not lab["manual_gate"] or lab["sources"]["node_api"]["finished"]!=12 or lab["phases"]["first_http"]["n"]<12 or json.loads(r.getheader("X-Entry-Stats-V2"))["peak_active"]>4:
             raise RuntimeError("manual gate")
