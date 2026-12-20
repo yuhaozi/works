@@ -516,7 +516,7 @@ index fa7d56b..39d9696 100644
  }
  
 diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
-index 6a05c8b..a0a0728 100644
+index 6a05c8b..10ad55f 100644
 --- a/component/dialer/dialer.go
 +++ b/component/dialer/dialer.go
 @@ -1,6 +1,7 @@
@@ -527,7 +527,7 @@ index 6a05c8b..a0a0728 100644
  	"context"
  	"errors"
  	"fmt"
-@@ -50,12 +51,26 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+@@ -50,12 +51,27 @@ func DialContext(ctx context.Context, network, address string, options ...Option
  		network = fmt.Sprintf("%s%d", network, opt.network)
  	}
  
@@ -543,8 +543,9 @@ index 6a05c8b..a0a0728 100644
 +  paxentry.ResolutionError(ctx,address)
 +  return nil,err
 + }
-+ if (network=="tcp"||network=="tcp4")&&paxentry.CheckTarget10(ctx,address,ips){ctx=paxentry.Mark10(ctx,ips[0])}
++ if (network=="tcp"||network=="tcp4")&&paxentry.CheckTarget10(ctx,address,ips){ctx=paxentry.MarkF(paxentry.Mark10(ctx,ips[0]),port)}
 + if (network=="tcp" || network=="tcp4") && !opt.tfo && !opt.mpTcp && paxentry.CanRoute9(ctx,address,ips) {
++  if opt.netDialer!=nil||DefaultSocketHook!=nil{ctx=paxentry.SerialF(ctx)}
 +  return paxentry.Dial9(ctx,address,ips,func(c context.Context, ip netip.Addr)(net.Conn,error){
 +   return dialContext(c,network,ip,port,opt)
 +  })
@@ -559,7 +560,7 @@ index 6a05c8b..a0a0728 100644
  
  	switch network {
  	case "tcp4", "tcp6", "udp4", "udp6":
-@@ -137,7 +152,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
+@@ -137,7 +153,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
  	return lc, address, nil
  }
  
@@ -855,10 +856,10 @@ index 0000000..7d0f699
 +func(g *fairGate)release(){g.mu.Lock();g.used--;g.dispatch();g.mu.Unlock()}
 diff --git a/internal/paxentry/lab10.go b/internal/paxentry/lab10.go
 new file mode 100644
-index 0000000..8e5807f
+index 0000000..625fbb5
 --- /dev/null
 +++ b/internal/paxentry/lab10.go
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,106 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -907,6 +908,7 @@ index 0000000..8e5807f
 +func Learn10(ctx context.Context,a netip.Addr){
 + if ip,ok:=ctx.Value(learnKey10{}).(netip.Addr);ok&&a==ip&&Public(a){
 +  front9.learn10(a,time.Now())
++  if port,_:=ctx.Value(checkF{}).(uint16);port!=0{front9.learnF(netip.AddrPortFrom(a,port),time.Now())}
 + }
 +}
 +func(g *router9)learn10(a netip.Addr,now time.Time){
@@ -1151,6 +1153,245 @@ index 0000000..e8d1047
 +  c.Close();y.Close()
 + }
 +}
+diff --git a/internal/paxentry/lab11f.go b/internal/paxentry/lab11f.go
+new file mode 100644
+index 0000000..603384b
+--- /dev/null
++++ b/internal/paxentry/lab11f.go
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import (
++ "context"
++ "errors"
++ "net"
++ "net/netip"
++ "os"
++ "runtime"
++ "sort"
++ "strconv"
++ "strings"
++ "sync"
++ "time"
++)
++
++// F never races a caller-supplied dialer or socket hook.
++type serialF struct{}
++func SerialF(ctx context.Context)context.Context{return context.WithValue(ctx,serialF{},true)}
++type checkF struct{}
++func MarkF(ctx context.Context,port string)context.Context{
++ if !settings.labF{return ctx}
++ n,e:=strconv.ParseUint(port,10,16);if e!=nil{return ctx}
++ return context.WithValue(ctx,checkF{},uint16(n))
++}
++type pairF struct{seen,ok time.Time}
++func(g *router9)touchF(k netip.AddrPort,now time.Time,resolved,ok bool){
++ if !Public(k.Addr())||k.Port()==0{return}
++ p,found:=g.poolF[k]
++ if !found&&!resolved{return}
++ if !found&&len(g.poolF)>=512{
++  var oldest time.Time;var victim netip.AddrPort
++  for v,x:=range g.poolF{if oldest.IsZero()||x.seen.Before(oldest){oldest=x.seen;victim=v}}
++  delete(g.poolF,victim);g.count["f_evicted"]++
++ }
++ if resolved{p.seen=now}
++ if ok{p.ok=now}
++ g.poolF[k]=p
++}
++func(g *router9)learnF(k netip.AddrPort,now time.Time){
++ g.Lock();defer g.Unlock();g.touchF(k,now,true,true)
++}
++// Snapshot under the router lock. Lock order is router -> ledger only.
++func qualityF(l *ledger11,k netip.AddrPort,now time.Time)int{
++ l.Lock();defer l.Unlock()
++ if p:=l.pairs[k];p!=nil{
++  for _,w:=range []int64{5,30}{
++   score,n,_:=p.score(now.Unix()/60,w);if n>=5{return int(score)}
++  }
++ }
++ return 50
++}
++func(g *router9)planF(now time.Time,dns []netip.Addr,port uint16)[]netip.Addr{
++ candidates:=make([]netip.Addr,0,8)
++ scores:=map[netip.Addr]int{}
++ for _,a:=range dns{
++  k:=netip.AddrPortFrom(a,port)
++  g.touchF(k,now,true,false)
++  if !g.cooling10(a,port,now){candidates=append(candidates,a);scores[a]=qualityF(audit11,k,now)}
++ }
++ current:=len(candidates)
++ // Never promote an old address ahead of a live DNS primary.
++ for k,p:=range g.poolF{
++  if k.Port()!=port||p.ok.IsZero()||now.Sub(p.seen)>5*time.Minute||now.Sub(p.ok)>5*time.Minute||g.cooling10(k.Addr(),port,now){continue}
++  if _,found:=scores[k.Addr()];found{continue}
++  q:=qualityF(audit11,k,now)
++  if q<50&&now.Sub(p.seen)>90*time.Second{continue}
++  candidates=append(candidates,k.Addr());scores[k.Addr()]=q
++ }
++ sort.SliceStable(candidates,func(i,j int)bool{
++  if scores[candidates[i]]==scores[candidates[j]]{return candidates[i].Less(candidates[j])}
++  return scores[candidates[i]]>scores[candidates[j]]
++ })
++ // Preserve DNS preference even when a historical address scores higher.
++ if current>0{
++  best:=-1;var primary netip.Addr
++  for _,a:=range dns{if v,ok:=scores[a];ok&&v>best{best=v;primary=a}}
++  for i,a:=range candidates{if a==primary{copy(candidates[1:i+1],candidates[:i]);candidates[0]=a;break}}
++ }
++ if len(candidates)>current{g.count["f_history"]++}
++ if len(candidates)>4{candidates=candidates[:4]}
++ if len(candidates)<2{
++  g.count["no_backup"]++
++  if len(candidates)==0{return dns[:1]}
++ }
++ if candidates[0]!=dns[0]{g.count["diverted"]++}
++ if len(candidates)>1{g.count["f_ready"]++;return candidates[:2]}
++ return candidates
++}
++var pressureF struct{sync.Mutex;next time.Time;high bool}
++func safeF(mem,load string,cores int)bool{
++ var avail int
++ for _,line:=range strings.Split(mem,"\n"){
++  if strings.HasPrefix(line,"MemAvailable:"){v:=strings.Fields(line);if len(v)>=2{avail,_=strconv.Atoi(v[1])};break}
++ }
++ v:=strings.Fields(load);if len(v)==0{return false}
++ x,e:=strconv.ParseFloat(v[0],64)
++ return e==nil&&x>=0&&x<float64(cores)*0.85&&avail>=96*1024
++}
++func stressedF()bool{
++ pressureF.Lock();defer pressureF.Unlock()
++ now:=time.Now()
++ if !now.Before(pressureF.next){
++  m,_:=os.ReadFile("/proc/meminfo");l,_:=os.ReadFile("/proc/loadavg")
++  pressureF.high=!safeF(string(m),string(l),runtime.NumCPU());pressureF.next=now.Add(3*time.Second)
++ }
++ return pressureF.high
++}
++type resultF struct{i int;c net.Conn;err error;duration time.Duration;reason string}
++// The dialer is TCP-only. No protocol bytes are sent until the winner is returned.
++func(g *router9)raceF(parent context.Context,p []netip.Addr,port uint16,f connect9,delay time.Duration)(net.Conn,error,int){
++ total,stop:=context.WithTimeout(parent,5*time.Second);defer stop()
++ ch:=make(chan resultF,2)
++ launched,received:=0,0
++ launch:=func(i int){
++  launched++
++  if i==1{g.inc("retries")}
++  go func(){
++   start:=time.Now()
++   ctx:=total
++   if i==0{var cancel context.CancelFunc;ctx,cancel=context.WithTimeout(total,1500*time.Millisecond);defer cancel()}
++   conn,err:=f(ctx,p[i])
++   if conn==nil&&err==nil{err=errors.New("empty dial result")}
++   if err==nil&&ctx.Err()!=nil{err=ctx.Err()}
++   ch<-resultF{i,conn,err,time.Since(start),classify11(parent.Err(),total.Err(),ctx.Err(),err)}
++  }()
++ }
++ if err:=parent.Err();err!=nil{return nil,err,0}
++ launch(0)
++ timer:=time.NewTimer(delay);defer timer.Stop()
++ var last error
++ var winner net.Conn
++ win:=-1
++ for received<launched{
++  select{
++  case <-timer.C:
++   if launched==1&&total.Err()==nil{g.inc("f_hedged");launch(1)}
++  case r:=<-ch:
++   received++
++   if winner!=nil{
++    if r.c!=nil{r.c.Close()}
++    g.inc("f_loser");continue
++   }
++   stage:="first";if r.i==1{stage="retry"}
++   now:=time.Now();k:=netip.AddrPortFrom(p[r.i],port)
++   audit11.record(k,stage,r.reason,now,r.duration)
++   if total.Err()!=nil{r.err=total.Err()}
++   if r.err==nil{
++    winner=r.c;win=r.i;stop();continue
++   }
++   if r.c!=nil{r.c.Close()}
++   last=r.err
++   if total.Err()==nil&&!errors.Is(r.err,context.Canceled){
++    g.recordPort(p[r.i],r.err,now,true,port)
++    if launched==1{g.inc("f_fast");launch(1)}
++   }
++  }
++ }
++ if winner!=nil&&parent.Err()==nil{
++  g.recordPort(p[win],nil,time.Now(),true,port)
++  g.Lock();g.touchF(netip.AddrPortFrom(p[win],port),time.Now(),false,true);g.Unlock()
++  if win==1{g.inc("rescued");g.inc("f_backup_win")}else if launched==2{g.inc("f_first_win")}
++  return winner,nil,launched
++ }
++ if winner!=nil{winner.Close()}
++ if parent.Err()!=nil{last=parent.Err()}else if total.Err()!=nil{last=total.Err()}
++ if total.Err()!=nil||errors.Is(last,context.Canceled){
++  g.inc("aborted");if errors.Is(last,context.DeadlineExceeded){g.inc("aborted_deadline")}else{g.inc("aborted_cancel")}
++ }
++ g.inc("f_failed")
++ return nil,last,launched
++}
++
++func(g *router9)learnWinF(a netip.Addr,port uint16){
++ g.Lock();defer g.Unlock();g.touchF(netip.AddrPortFrom(a,port),time.Now(),false,true)
++}
+diff --git a/internal/paxentry/lab11f_test.go b/internal/paxentry/lab11f_test.go
+new file mode 100644
+index 0000000..35385c3
+--- /dev/null
++++ b/internal/paxentry/lab11f_test.go
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package paxentry
++import("net";"net/netip";"context";"errors";"testing";"time";"sync")
++func TestPax11FPool(t *testing.T){
++ if _,ok:=parseOptions("lab11-f=1");ok{t.Fatal("unguarded")}
++ o,ok:=parseOptions("entry-mode=2\nlab10=1\nlab11=1\nlab11-f=1")
++ if !ok||!o.labF{t.Fatal("flag")}
++ g:=newRouter9();a:=netip.MustParseAddr("1.0.0.1");b:=netip.MustParseAddr("8.8.4.4")
++ k:=netip.AddrPortFrom(b,443);now:=time.Now()
++ g.learnF(k,now)
++ dns:=[]netip.Addr{a}
++ if len(g.planPort(now,dns,o,444))!=1||len(g.planPort(now,dns,o,443))!=2{t.Fatal("isolation")}
++ g.learnF(netip.MustParseAddrPort("192.168.1.1:443"),now)
++ if len(g.poolF)!=3{t.Fatal("private")}
++ if len(g.planPort(now.Add(301*time.Second),dns,o,443))!=1{t.Fatal("expired")}
++ if !safeF("MemAvailable: 160000 kB","0.1 0.1",4)||safeF("","0.0",4)||safeF("MemAvailable: 200000 kB","4.2",4)||safeF("MemAvailable: 90000 kB","0.0",4){t.Fatal("pressure")}
++}
++func TestPax11FRace(t *testing.T){
++ p:=[]netip.Addr{netip.MustParseAddr("1.0.0.1"),netip.MustParseAddr("8.8.4.4")}
++ for _,mode:=range []string{"fast","slow","fail","both","cancel","late"}{
++  g:=newRouter9()
++  ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
++  x,y:=net.Pipe();l,z:=net.Pipe()
++  f:=func(c context.Context,a netip.Addr)(net.Conn,error){
++   if a==p[0]{
++    switch mode{
++    case "fast":return x,nil
++    case "slow":<-c.Done();return nil,c.Err()
++    case "late":<-c.Done();return l,nil
++    case "cancel":cancel();return nil,c.Err()
++    default:return nil,errors.New("first")
++    }
++   }
++   if mode=="both"{return nil,errors.New("second")}
++   return x,nil
++  }
++  delay:=time.Millisecond*5;if mode=="fast"||mode=="cancel"{delay=time.Second}
++  conn,e,n:=g.raceF(ctx,p,443,f,delay)
++  cancel()
++  if mode=="cancel"||mode=="both"{if conn!=nil||e==nil{t.Fatal(mode)}}else if conn!=x||e!=nil{t.Fatal(mode,e)}
++  if mode=="fast"&&n!=1||mode=="slow"&&(n!=2||g.count["f_hedged"]!=1)||mode=="fail"&&g.count["f_fast"]!=1{t.Fatal(mode,n)}
++  if mode=="late"{z.SetReadDeadline(time.Now().Add(time.Second));_,err:=z.Read(make([]byte,1));if err==nil||err.Error()!="EOF"{t.Fatal("leak",err)}}
++  x.Close();y.Close();l.Close();z.Close()
++ }
++}
++func TestPax11FParallel(t *testing.T){
++ g:=newRouter9();a:=netip.MustParseAddr("9.9.9.9")
++ var wg sync.WaitGroup
++ for i:=1;i<=550;i++{wg.Add(1);go func(port uint16){defer wg.Done();g.learnF(netip.AddrPortFrom(a,port),time.Now());g.planPort(time.Now(),[]netip.Addr{a},options{entryMode:2,labF:true},port)}(uint16(i))}
++ wg.Wait();if len(g.poolF)!=512{t.Fatal("pool limit")}
++}
 diff --git a/internal/paxentry/lab7.go b/internal/paxentry/lab7.go
 new file mode 100644
 index 0000000..dea66e9
@@ -1364,10 +1605,10 @@ index 0000000..e0d56af
 +}
 diff --git a/internal/paxentry/lab9.go b/internal/paxentry/lab9.go
 new file mode 100644
-index 0000000..2de99b7
+index 0000000..79c84ab
 --- /dev/null
 +++ b/internal/paxentry/lab9.go
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,199 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1390,6 +1631,7 @@ index 0000000..2de99b7
 +}
 +type router9 struct {
 + sync.Mutex
++ poolF map[netip.AddrPort]pairF
 + ports map[netip.AddrPort]port10
 + nextID uint64
 + table map[netip.Addr]endpoint9
@@ -1397,7 +1639,7 @@ index 0000000..2de99b7
 + slots chan struct{}
 +}
 +func newRouter9()*router9{
-+ return &router9{ports:make(map[netip.AddrPort]port10),table:make(map[netip.Addr]endpoint9),count:make(map[string]uint64),slots:make(chan struct{},2)}
++ return &router9{poolF:make(map[netip.AddrPort]pairF),ports:make(map[netip.AddrPort]port10),table:make(map[netip.Addr]endpoint9),count:make(map[string]uint64),slots:make(chan struct{},2)}
 +}
 +var front9=newRouter9()
 +func eligible9(ctx context.Context,addr string,ips []netip.Addr,mode int)bool{
@@ -1426,6 +1668,7 @@ index 0000000..2de99b7
 +  for a,e:=range g.table{if e.seen!=now{delete(g.table,a)}}
 + }
 + if o.entryMode!=2{return picks}
++ if o.labF&&port!=0{return g.planF(now,picks,port)}
 + if Public(o.spare){add(o.spare)}
 + var recent netip.Addr
 + var last time.Time
@@ -1478,6 +1721,7 @@ index 0000000..2de99b7
 +   _,s,_:=net.SplitHostPort(t.addr);n,_:=strconv.ParseUint(s,10,16);port=uint16(n)
 +  }
 + }
++ if o.labF&&ctx.Value(serialF{})!=nil{g.inc("f_serial");o.labF=false}
 + parent11:=ctx
 + picks:=g.planPort(time.Now(),ips,o,port)
 + if len(picks)>1{
@@ -1488,6 +1732,10 @@ index 0000000..2de99b7
 +   select{
 +   case g.slots<-struct{}{}:
 +    defer func(){<-g.slots}()
++    if o.labF&&port!=0{
++     if stressedF(){g.inc("f_pressure");picks=picks[:1];break}
++     return g.raceF(ctx,picks,port,f,400*time.Millisecond)
++    }
 +    var cancel context.CancelFunc
 +    ctx,cancel=context.WithTimeout(ctx,5*time.Second);defer cancel()
 +   default:g.inc("busy");picks=picks[:1]
@@ -1519,11 +1767,15 @@ index 0000000..2de99b7
 +   if port!=0{
 +    if errors.Is(err,context.DeadlineExceeded){g.inc("aborted_deadline")}else{g.inc("aborted_cancel")}
 +   }
++   if o.labF&&port!=0&&errors.Is(err,context.DeadlineExceeded)&&time.Since(started11)>=1500*time.Millisecond{
++    g.Lock();g.result10(a,port,false,true,time.Now());g.count["f_slow"]++;g.Unlock()
++   }
 +   g.inc("aborted")
 +   return nil,err,i+1
 +  }
 +  g.recordPort(a,err,time.Now(),o.entryMode==2,port)
 +  if err==nil{
++   if o.labF&&port!=0{g.learnWinF(a,port)}
 +   if i>0{g.inc("rescued")}
 +   return conn,nil,i+1
 +  }
@@ -1549,6 +1801,7 @@ index 0000000..2de99b7
 +func Stats9()string{
 + g:=front9;g.Lock();defer g.Unlock()
 + m:=map[string]uint64{"mode":uint64(settings.entryMode),"cooling":0,"spare":0}
++ if enabled11()&&settings.labF{m["f_enabled"]=1}
 + if settings.spare.IsValid(){m["spare"]=1}
 + for _,e:=range g.table{if time.Now().Before(e.until){m["cooling"]++}}
 + for _,p:=range g.ports{if time.Now().Before(p.until){m["cooling"]++}}
@@ -1784,10 +2037,10 @@ index 0000000..015f478
 +}
 diff --git a/internal/paxentry/pacing.go b/internal/paxentry/pacing.go
 new file mode 100644
-index 0000000..3acdd39
+index 0000000..a8ccdee
 --- /dev/null
 +++ b/internal/paxentry/pacing.go
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,266 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +package paxentry
 +
@@ -1807,6 +2060,7 @@ index 0000000..3acdd39
 +
 +// Immutable startup options. There is no dynamic controller or background sampler.
 +type options struct {
++ labF bool
 + lab11 bool
 + lab10 bool
 + entryMode int
@@ -1837,6 +2091,7 @@ index 0000000..3acdd39
 +  n,err:=strconv.Atoi(value)
 +  if err!=nil{return defaults(),false}
 +  switch key{
++  case "lab11-f":if n<0||n>1{return defaults(),false};o.labF=n==1
 +  case "lab11":if n<0||n>1{return defaults(),false};o.lab11=n==1
 +  case "lab10":if n<0||n>1{return defaults(),false};o.lab10=n==1
 +  case "entry-mode":if n<0||n>2{return defaults(),false};o.entryMode=n
@@ -1853,6 +2108,7 @@ index 0000000..3acdd39
 +  }
 + }
 + if o.shareAuto&&(o.backoff>0||o.coalesce){return defaults(),false}
++ if o.labF&&(!o.lab11||!o.lab10||o.entryMode!=2||o.spare.IsValid()){return defaults(),false}
 + return o,len(seen)>0
 +}
 +

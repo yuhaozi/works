@@ -1,3 +1,23 @@
+# Lab11-F · opt-in guarded TCP rescue
+Parent 84f722851df6daedec78efacefea74dc99c3ca66. Requires entry-mode=2,
+lab10=1, lab11=1 and lab11-f=1, no manual spare. Remove lab11-f to restore E.
+The original host digest, SS matching and public IPv4 eligibility still apply.
+Custom dialers or socket hooks retain E. No HTTP replay or selector changes.
+Only observed addresses with TCP success on the same port are historical
+candidates. Resolver TTL is unavailable. Both observation and success must be
+within 300s (90s observation for scores below 50). Historical wins cannot
+refresh DNS age. Cap 512 records, shortlist four and dial at most two.
+Prefer a live DNS primary. Rank by 5/30 minute score (neutral 50 for sparse
+data). Reuse 30-300s port cooldown and count single slow parent expirations
+towards cooldown. No new health-check probes.
+Two global race slots, 400ms stagger, immediate failover on early error.
+First attempt 1.5s, overall <=5s and parent deadline. Missing proc data,
+MemAvailable below 96MiB or 1m load >=0.85 per core disables second dial.
+Pressure sampled on demand, cached 3s. Cancel and drain loser before returning.
+X-Entry-Lab9 f_* counters. retries now includes overlapping attempts.
+Backup wins are not proof that the original path would have failed.
+E and F differ in historical address selection. An older address may no
+longer serve the intended node. Only use with trusted stable endpoint pools.
 # Lab11-E / Mihomo v1.19.35
 Based on c5f2e1664be866f289be6d092c43288d5d81e442. Lab10 D plus lab11=1
 enables diagnostics. No new outbound probes in the core, no selector writes.
