@@ -1,3 +1,16 @@
+# Lab11-E / Mihomo v1.19.35
+Based on c5f2e1664be866f289be6d092c43288d5d81e442. Lab10 D plus lab11=1
+enables diagnostics. No new outbound probes in the core, no selector writes.
+Eligible foreground TCP dials only. Classify first/retry by context state at return.
+Parent expiration wins over inner deadlines. Parent cancellation is excluded
+from scoring. Short and long windows include current and previous 4 or 29
+minute buckets. Up to 256 anonymous IP:port pairs. Worst score among pairs
+with at least five attempts = floor(success fraction * (100 - min(20,
+floor(mean successful milliseconds / 100)))). Not an availability probability.
+X-Entry-Lab11 includes aggregate outcomes by matched host suffix, no target
+strings. Labels count TCP outcomes, not authentication, streaming or app data.
+Old behavior and config remain available by removing lab11=1 and restarting.
+
 # Mihomo v1.19.35-entry-lab10
 
 Lab9 commit 3d94a2f80f42d1fe830136e325e801fe09c0065a, same upstream.
